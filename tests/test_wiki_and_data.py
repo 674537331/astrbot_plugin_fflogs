@@ -213,7 +213,11 @@ def test_pvp_map_image_is_cached_and_embedded(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_quest_graph_can_provide_progress_from_cached_csv(tmp_path):
+def test_quest_graph_can_provide_progress_from_cached_csv(tmp_path, monkeypatch):
+    async def no_api_records(self):
+        return []
+
+    monkeypatch.setattr(QuestGraphService, "_load_from_xivapi", no_api_records)
     (tmp_path / "Quest.csv").write_text(
         "#,Name,PreviousQuest[0],Type\n"
         "1,前置任务,0,0\n"
@@ -229,7 +233,11 @@ def test_quest_graph_can_provide_progress_from_cached_csv(tmp_path):
     asyncio.run(scenario())
 
 
-def test_quest_graph_uses_versioned_msq_endpoint_and_rejects_side_quests(tmp_path):
+def test_quest_graph_uses_versioned_msq_endpoint_and_rejects_side_quests(tmp_path, monkeypatch):
+    async def no_api_records(self):
+        return []
+
+    monkeypatch.setattr(QuestGraphService, "_load_from_xivapi", no_api_records)
     (tmp_path / "Quest.csv").write_text(
         "#,Name,Id,Expansion,PreviousQuest[0],Type\n"
         "1,起点,Root,0,0,0\n"
