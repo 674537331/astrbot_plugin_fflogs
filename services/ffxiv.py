@@ -14,50 +14,19 @@ from .http import create_http_client
 
 logger = logging.getLogger(__name__)
 
-CN_DCS = ("陆行鸟", "莫古力", "猫小胖", "豆豆柴")
+CN_REGION = "China"
+PRICE_LIMIT = 5
 CHINA_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 XIVAPI_SEARCH_URL = "https://xivapi-v2.xivcdn.com/api/search"
 UNIVERSALIS_API_URL = "https://universalis.app/api/v2"
-SERVER_STATUS_URL = "https://ff14act.web.sdo.com/api/serverStatus/getServerStatus"
 NEWS_LIST_URL = "https://cqnews.web.sdo.com/api/news/newsList"
 NEWS_DETAIL_URL = "https://cqnews.web.sdo.com/api/news/newsDetail"
 NEWS_DETAIL_BASE_URL = "https://ff.web.sdo.com/web8/index.html#/newstab/newscont"
 NEWS_CATEGORY_CODES = "8324,8325,8326,8327,5309,5310,5311,5312,5313"
-MAINTENANCE_CATEGORY_CODE = "8324"
-MAINTENANCE_DONE_KEYWORDS = (
-    "完成公告",
-    "维护完成",
-    "现已完成",
-    "维护现已完成",
-)
-IMPORTANT_MAINTENANCE_KEYWORDS = (
-    "全区全服更新维护公告",
-    "临时维护",
-    "停机维护",
-    "无法登录游戏",
-    "服务器临时维护",
-)
-LOW_IMPACT_MAINTENANCE_KEYWORDS = (
-    "调整维护",
-    "调整优化",
-    "网络线路调整",
-    "线路优化",
-)
 
 
 class FFXIVAPIError(RuntimeError):
     """An upstream FF14 service returned an invalid response."""
-
-
-@dataclass(frozen=True)
-class MaintenanceItem:
-    title: str
-    url: str
-    status: str
-    impact_level: str
-    impact_text: str
-    start_at: datetime
-    end_at: datetime
 
 
 @dataclass(frozen=True)
@@ -74,26 +43,6 @@ class EventItem:
 class FFXIVService:
     def __init__(self, config: Mapping[str, Any]):
         self.config = config
-
-    def get_news_count(self) -> int:
-        try:
-            count = int(self.config.get("news_count", 5))
-        except (TypeError, ValueError):
-            count = 5
-        return min(max(count, 1), 20)
-
-    def show_low_impact_maintenance(self) -> bool:
-        value = self.config.get("show_low_impact_maintenance", False)
-        if isinstance(value, str):
-            return value.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-                "是",
-                "开启",
-            }
-        return bool(value)
 
     @staticmethod
     def _xivapi_query_value(value: str) -> str:
@@ -130,20 +79,38 @@ class FFXIVService:
         name = first.get("fields", {}).get("Name")
         return first.get("row_id"), name if isinstance(name, str) else None
 
-    async def _get_dc_lowest_price(
-        self,
-        client: httpx.AsyncClient,
-        item_id: int,
-        dc: str,
-    ) -> dict[str, Any] | None:
-        url = f"{UNIVERSALIS_API_URL}/{quote(dc)}/{item_id}"
-        response = await client.get(url, params={"listings": 1})
-        response.raise_for_status()
-        listings = response.json().get("listings", [])
-        if not isinstance(listings, list) or not listings:
-            return None
-        listing = listings[0]
-        return listing if isinstance(listing, dict) else None
+    @staticmethod
+    def lowest_world_listings(listings: list[Any]) -> list[dict[str, Any]]:
+        """Return one cheapest valid listing per world, then rank globally."""
+        names_by_id = {
+            entry["worldID"]: entry["worldName"].strip()
+            for entry in listings
+            if isinstance(entry, dict)
+            and type(entry.get("worldID")) is int
+            and isinstance(entry.get("worldName"), str)
+            and entry["worldName"].strip()
+        }
+        best: dict[str, dict[str, Any]] = {}
+        for entry in listings:
+            if not isinstance(entry, dict):
+                continue
+            price = entry.get("pricePerUnit")
+            quantity = entry.get("quantity")
+            if type(price) is not int or price <= 0 or type(quantity) is not int or quantity <= 0:
+                continue
+            world_id = entry.get("worldID")
+            name = entry.get("worldName")
+            world = name.strip() if isinstance(name, str) else ""
+            if type(world_id) is int and world_id > 0:
+                world = names_by_id.get(world_id) or world or f"服务器 ID {world_id}"
+            if not world:
+                continue
+            previous = best.get(world)
+            if previous is None or price < previous["pricePerUnit"]:
+                best[world] = {**entry, "worldName": world}
+        return sorted(best.values(), key=lambda entry: (entry["pricePerUnit"], entry["worldName"]))[
+            :PRICE_LIMIT
+        ]
 
     async def query_prices(self, item_name: str) -> str:
         item_name = item_name.strip()
@@ -155,76 +122,36 @@ class FFXIVService:
             if item_id is None or not real_name:
                 return f"❌ 未找到物品: {item_name}，请检查名称。"
 
-            price_results = await asyncio.gather(
-                *(self._get_dc_lowest_price(client, item_id, dc) for dc in CN_DCS),
-                return_exceptions=True,
+            # No listings limit: a global top-N listing cap can contain only one world.
+            # Request just the necessary fields to keep the regional response small.
+            response = await client.get(
+                f"{UNIVERSALIS_API_URL}/{quote(CN_REGION)}/{item_id}",
+                params={
+                    "entries": 0,
+                    "fields": "listings.worldID,listings.worldName,listings.pricePerUnit,"
+                    "listings.quantity,listings.hq",
+                },
             )
-
-        message = [f"💵 【{real_name}】全大区最低价一览"]
-        for dc, result in zip(CN_DCS, price_results, strict=True):
-            if isinstance(result, Exception):
-                logger.warning(
-                    "获取 %s 物价失败: %s",
-                    dc,
-                    type(result).__name__,
-                )
-                result = None
-            if result:
-                hq_mark = " (HQ)" if result.get("hq", False) else ""
-                message.append(
-                    f"[{dc}] {result.get('pricePerUnit', '未知')} 金币"
-                    f" @ {result.get('worldName', '未知')}"
-                    f" x{result.get('quantity', 0)}{hq_mark}",
-                )
-            else:
-                message.append(f"[{dc}] 暂无在售或查询失败")
-        return "\n".join(message)
-
-    @staticmethod
-    def _format_preferred_status(server: Mapping[str, Any]) -> str:
-        if server.get("isnew", False):
-            return "优待状态: 特别优待"
-        if server.get("isupgrade", False):
-            return "优待状态: 优待"
-        return "优待状态: 普通"
-
-    @classmethod
-    def format_server_status(cls, data: list[dict[str, Any]]) -> str:
-        message = ["🌐 国服服务器状态一览"]
-        for area in data:
-            area_name = area.get("AreaName", "未知大区")
-            servers = area.get("Group", [])
-            message.append(f"\n【{area_name}】")
-            if not isinstance(servers, list) or not servers:
-                message.append("  暂无服务器状态")
-                continue
-            for server in servers:
-                if not isinstance(server, dict) or server.get("iskong"):
-                    continue
-                statuses = [
-                    "运行中" if server.get("runing", False) else "维护中",
-                    "可转入" if server.get("isint", False) else "不可转入",
-                    "可转出" if server.get("isout", False) else "不可转出",
-                    ("可创建新角色" if server.get("iscreate", False) else "不可创建新角色"),
-                    cls._format_preferred_status(server),
-                ]
-                message.append(
-                    f"  {server.get('name', '未知服务器')}: {' / '.join(statuses)}",
-                )
-        return "\n".join(message)
-
-    async def query_server_status(self) -> str:
-        async with create_http_client(self.config, timeout=10.0) as client:
-            response = await client.get(SERVER_STATUS_URL)
             response.raise_for_status()
-            data = response.json()
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("listings"), list):
+                raise FFXIVAPIError("invalid Universalis listings response")
+            ranked = self.lowest_world_listings(payload["listings"])
 
-        if not data.get("IsSuccess"):
-            raise FFXIVAPIError("server status API returned failure")
-        areas = data.get("Data", [])
-        if not isinstance(areas, list):
-            raise FFXIVAPIError("server status API returned invalid data")
-        return self.format_server_status(areas)
+        if not ranked:
+            return f"💵 【{real_name}】Universalis 暂无有效在售数据。"
+
+        message = [f"💵 【{real_name}】国服最低单价服务器 TOP {len(ranked)}"]
+        for index, entry in enumerate(ranked, start=1):
+            hq_mark = " (HQ)" if entry.get("hq") is True else ""
+            message.append(
+                f"{index}. {entry['worldName']}：{entry['pricePerUnit']:,} 金币/件"
+                f" x{entry['quantity']}{hq_mark}",
+            )
+        if len(ranked) < PRICE_LIMIT:
+            message.append("当前有效在售数据不足 5 个服务器。")
+        message.append("数据来源：Universalis 玩家上传的在售记录，可能滞后；NQ/HQ 混合排序，不含税。")
+        return "\n".join(message)
 
     @staticmethod
     def official_news_url(item: Mapping[str, Any]) -> str:
@@ -282,42 +209,6 @@ class FFXIVService:
         detail = data.get("Data", {})
         return detail if isinstance(detail, dict) else {}
 
-    @classmethod
-    def format_news_list(cls, items: list[dict[str, Any]]) -> str:
-        if not items:
-            return "📰 暂无官方新闻。"
-        message = ["📰 最新官方情报"]
-        for index, item in enumerate(items, start=1):
-            publish_date = str(item.get("PublishDate", "")).split(" ")[0].replace("/", "-")
-            title = item.get("Title", "未命名公告")
-            message.append(
-                f"{index}. [{publish_date}] {title}\n{cls.official_news_url(item)}",
-            )
-        return "\n".join(message)
-
-    async def query_news(self) -> str:
-        count = self.get_news_count()
-        async with create_http_client(self.config, timeout=10.0) as client:
-            items = await self._fetch_news_list(
-                client,
-                NEWS_CATEGORY_CODES,
-                count,
-            )
-        return self.format_news_list(items[:count])
-
-    @staticmethod
-    def _is_maintenance_candidate(item: Mapping[str, Any]) -> bool:
-        text = f"{item.get('Title', '')} {item.get('Summary', '')}"
-        return "维护" in text and not any(keyword in text for keyword in MAINTENANCE_DONE_KEYWORDS)
-
-    @staticmethod
-    def _classify_maintenance_impact(text: str) -> tuple[str, str]:
-        if any(keyword in text for keyword in IMPORTANT_MAINTENANCE_KEYWORDS):
-            return "important", "重点维护，可能影响登录"
-        if any(keyword in text for keyword in LOW_IMPACT_MAINTENANCE_KEYWORDS):
-            return "low", "网络/线路调整，通常只影响少部分用户"
-        return "general", "一般维护，可能影响部分功能"
-
     @staticmethod
     def _normalize_now(now: datetime | None) -> datetime:
         if now is None:
@@ -341,7 +232,7 @@ class FFXIVService:
         return now.year
 
     @classmethod
-    def parse_maintenance_time(
+    def parse_announcement_time(
         cls,
         text: str,
         now: datetime | None = None,
@@ -439,112 +330,6 @@ class FFXIVService:
             return None, None
         return None, None
 
-    @classmethod
-    def build_maintenance_item(
-        cls,
-        item: Mapping[str, Any],
-        detail: Mapping[str, Any],
-        now: datetime | None = None,
-    ) -> MaintenanceItem | None:
-        title = str(
-            detail.get("Title") or item.get("Title") or "未命名维护公告",
-        )
-        summary = str(detail.get("Summary") or item.get("Summary") or "")
-        content_text = cls._plain_text_from_html(
-            str(detail.get("Content") or ""),
-        )
-        all_text = f"{title}\n{summary}\n{content_text}"
-        if any(keyword in all_text for keyword in MAINTENANCE_DONE_KEYWORDS):
-            return None
-
-        start_at, end_at = cls.parse_maintenance_time(all_text, now)
-        current = cls._normalize_now(now)
-        if start_at is None or end_at is None or end_at < current:
-            return None
-
-        impact_level, impact_text = cls._classify_maintenance_impact(all_text)
-        status = "进行中" if start_at <= current <= end_at else "预定"
-        url_source = detail if detail else item
-        return MaintenanceItem(
-            title=title,
-            url=cls.official_news_url(url_source),
-            status=status,
-            impact_level=impact_level,
-            impact_text=impact_text,
-            start_at=start_at,
-            end_at=end_at,
-        )
-
-    def format_maintenance_list(self, items: list[MaintenanceItem]) -> str:
-        important = [item for item in items if item.impact_level == "important"]
-        general = [item for item in items if item.impact_level == "general"]
-        low = [item for item in items if item.impact_level == "low"]
-        show_all = self.show_low_impact_maintenance()
-
-        if not important and not show_all:
-            hidden_count = len(general) + len(low)
-            if hidden_count:
-                return (
-                    "🛠️ 当前没有影响登录的重点维护公告。\n"
-                    f"已隐藏 {hidden_count} 条一般/低影响维护公告，"
-                    "可在插件配置中开启显示。"
-                )
-            return "🛠️ 当前没有正在进行中或已预定的重点维护公告。"
-
-        display_items = important + general + low if show_all else important
-        if not display_items:
-            return "🛠️ 当前没有正在进行中或已预定的维护公告。"
-
-        heading = "🛠️ 当前维护公告" if show_all else "🛠️ 当前重点维护公告"
-        message = [heading]
-        for index, item in enumerate(display_items, start=1):
-            time_text = f"{item.start_at:%Y-%m-%d %H:%M} 至 {item.end_at:%Y-%m-%d %H:%M}"
-            message.append(
-                f"{index}. [{item.status}] {item.title}\n"
-                f"影响: {item.impact_text}\n"
-                f"时间: {time_text}\n"
-                f"{item.url}",
-            )
-        return "\n".join(message)
-
-    async def query_maintenance(self) -> str:
-        async with create_http_client(self.config, timeout=15.0) as client:
-            news_items = await self._fetch_news_list(
-                client,
-                MAINTENANCE_CATEGORY_CODE,
-                30,
-            )
-            candidates = [
-                item
-                for item in news_items
-                if self._is_maintenance_candidate(item) and isinstance(item.get("Id"), int)
-            ]
-            semaphore = asyncio.Semaphore(5)
-
-            async def fetch_detail(item: dict[str, Any]):
-                async with semaphore:
-                    return await self._fetch_news_detail(client, item["Id"])
-
-            details = await asyncio.gather(
-                *(fetch_detail(item) for item in candidates),
-                return_exceptions=True,
-            )
-
-        maintenance_items = []
-        for item, detail in zip(candidates, details, strict=True):
-            if isinstance(detail, Exception):
-                logger.warning(
-                    "获取维护公告详情失败: %s (%s)",
-                    item.get("Id"),
-                    type(detail).__name__,
-                )
-                continue
-            maintenance = self.build_maintenance_item(item, detail)
-            if maintenance is not None:
-                maintenance_items.append(maintenance)
-        maintenance_items.sort(key=lambda entry: entry.start_at)
-        return self.format_maintenance_list(maintenance_items)
-
     @staticmethod
     def _event_category(text: str) -> str | None:
         if any(keyword in text for keyword in ("周边", "商品", "手办", "销售", "商城")):
@@ -574,7 +359,7 @@ class FFXIVService:
         category = cls._event_category(all_text)
         if category is None:
             return None
-        start_at, end_at = cls.parse_maintenance_time(all_text, now)
+        start_at, end_at = cls.parse_announcement_time(all_text, now)
         uncertain = bool(re.search(r"\?{2,}|待定|未定|另行通知|时间待确认", all_text))
         confirmed = bool(start_at and end_at and not uncertain)
         if confirmed:

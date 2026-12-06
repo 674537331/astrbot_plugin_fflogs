@@ -8,9 +8,6 @@ from typing import Any
 FEATURE_NAMES = (
     "logs",
     "price",
-    "status",
-    "news",
-    "maint",
     "wiki",
     "patch",
     "ocean",
