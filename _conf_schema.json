@@ -14,77 +14,182 @@
     "secret": true,
     "default": ""
   },
-  "proxy_url": {
-    "description": "插件请求代理地址",
-    "type": "string",
-    "hint": "可选。留空则不使用代理，例如 http://127.0.0.1:7890",
-    "default": ""
-  },
-  "news_count": {
-    "description": "最新官方情报显示条数",
-    "type": "int",
-    "hint": "用于 /ff14news，范围 1-20，默认 5",
-    "default": 5
-  },
-  "show_low_impact_maintenance": {
-    "description": "显示一般/低影响维护公告",
-    "type": "bool",
-    "hint": "默认关闭。开启后 /ff14maint 会显示不一定影响登录的维护、网络调整和线路优化公告",
-    "default": false
-  },
   "feature_switches": {
     "description": "功能开关",
     "type": "object",
     "items": {
-      "logs": {"description": "FFLogs查询", "type": "bool", "default": true},
-      "price": {"description": "国服物价", "type": "bool", "default": true},
-      "status": {"description": "服务器状态", "type": "bool", "default": true},
-      "news": {"description": "官网新闻", "type": "bool", "default": true},
-      "maint": {"description": "维护公告", "type": "bool", "default": true},
-      "wiki": {"description": "FF14资料查询（兼容键名 wiki）", "type": "bool", "default": true},
-      "patch": {"description": "版本更新", "type": "bool", "default": true},
-      "ocean": {"description": "海钓查询", "type": "bool", "default": true},
-      "fashion": {"description": "时尚评鉴", "type": "bool", "default": true},
-      "pvp": {"description": "PvP轮换", "type": "bool", "default": true},
-      "events": {"description": "限时活动", "type": "bool", "default": true},
-      "calendar": {"description": "综合日历", "type": "bool", "default": true},
-      "wiki_llm_tool": {"description": "FF14资料 LLM Tool（兼容键名）", "type": "bool", "default": true}
+      "logs": {
+        "description": "FFLogs查询",
+        "type": "bool",
+        "default": true
+      },
+      "price": {
+        "description": "国服物价",
+        "type": "bool",
+        "default": true
+      },
+      "wiki": {
+        "description": "FF14资料查询（兼容键名 wiki）",
+        "type": "bool",
+        "default": true
+      },
+      "patch": {
+        "description": "版本更新",
+        "type": "bool",
+        "default": true
+      },
+      "ocean": {
+        "description": "海钓查询",
+        "type": "bool",
+        "default": true
+      },
+      "fashion": {
+        "description": "时尚评鉴",
+        "type": "bool",
+        "default": true
+      },
+      "pvp": {
+        "description": "PvP轮换",
+        "type": "bool",
+        "default": true
+      },
+      "events": {
+        "description": "限时活动",
+        "type": "bool",
+        "default": true
+      },
+      "calendar": {
+        "description": "综合日历",
+        "type": "bool",
+        "default": true
+      },
+      "wiki_llm_tool": {
+        "description": "FF14资料 LLM Tool（兼容键名）",
+        "type": "bool",
+        "default": true
+      }
     }
   },
   "calendar_sections": {
     "description": "综合日历显示栏目",
     "type": "list",
-    "options": ["daily", "weekly", "pvp", "events"],
-    "labels": ["日常", "周常", "PvP", "活动"],
-    "default": ["daily", "weekly", "pvp", "events"]
+    "options": [
+      "daily",
+      "weekly",
+      "pvp",
+      "events"
+    ],
+    "labels": [
+      "日常",
+      "周常",
+      "PvP",
+      "活动"
+    ],
+    "default": [
+      "daily",
+      "weekly",
+      "pvp",
+      "events"
+    ]
   },
   "daily_items": {
     "description": "日常清单",
     "type": "list",
-    "options": ["随机任务", "友好部族", "每日通缉", "纷争前线日随", "大国防联军筹备"],
-    "labels": ["随机任务", "友好部族", "每日通缉", "纷争前线日随", "大国防联军筹备"],
-    "default": ["随机任务", "友好部族", "每日通缉", "纷争前线日随", "大国防联军筹备"]
+    "options": [
+      "随机任务",
+      "友好部族",
+      "每日通缉",
+      "纷争前线日随",
+      "大国防联军筹备"
+    ],
+    "labels": [
+      "随机任务",
+      "友好部族",
+      "每日通缉",
+      "纷争前线日随",
+      "大国防联军筹备"
+    ],
+    "default": [
+      "随机任务",
+      "友好部族",
+      "每日通缉",
+      "纷争前线日随",
+      "大国防联军筹备"
+    ]
   },
   "weekly_items": {
     "description": "周常清单",
     "type": "list",
-    "options": ["神典石", "天书", "周限制副本/零式", "幻巧", "老主顾", "B怪周常"],
-    "labels": ["神典石", "天书", "周限制副本/零式", "幻巧", "老主顾", "B怪周常"],
-    "default": ["神典石", "天书", "周限制副本/零式", "幻巧", "老主顾", "B怪周常"]
+    "options": [
+      "神典石",
+      "天书",
+      "周限制副本/零式",
+      "幻巧",
+      "老主顾",
+      "B怪周常"
+    ],
+    "labels": [
+      "神典石",
+      "天书",
+      "周限制副本/零式",
+      "幻巧",
+      "老主顾",
+      "B怪周常"
+    ],
+    "default": [
+      "神典石",
+      "天书",
+      "周限制副本/零式",
+      "幻巧",
+      "老主顾",
+      "B怪周常"
+    ]
   },
   "event_categories": {
     "description": "限时活动类型",
     "type": "list",
-    "options": ["季节活动", "联动活动", "奖励型运营活动"],
-    "labels": ["季节活动", "联动活动", "奖励型运营活动"],
-    "default": ["季节活动", "联动活动", "奖励型运营活动"]
+    "options": [
+      "季节活动",
+      "联动活动",
+      "奖励型运营活动"
+    ],
+    "labels": [
+      "季节活动",
+      "联动活动",
+      "奖励型运营活动"
+    ],
+    "default": [
+      "季节活动",
+      "联动活动",
+      "奖励型运营活动"
+    ]
   },
   "reminder_types": {
     "description": "主动提醒类型",
     "hint": "2.1.0 升级后默认不选择任何提醒，避免升级后意外推送",
     "type": "list",
-    "options": ["daily_refresh", "weekly_refresh", "ocean", "gather", "fish", "event_start", "event_end", "pvp_weekly", "fashion"],
-    "labels": ["日常刷新", "周常刷新", "海钓", "采集", "天气鱼", "活动开始", "活动结束", "PvP周历", "时尚评鉴"],
+    "options": [
+      "daily_refresh",
+      "weekly_refresh",
+      "ocean",
+      "gather",
+      "fish",
+      "event_start",
+      "event_end",
+      "pvp_weekly",
+      "fashion"
+    ],
+    "labels": [
+      "日常刷新",
+      "周常刷新",
+      "海钓",
+      "采集",
+      "天气鱼",
+      "活动开始",
+      "活动结束",
+      "PvP周历",
+      "时尚评鉴"
+    ],
     "default": []
   },
   "reminder_targets": {
@@ -95,34 +200,98 @@
         "name": "海钓路线/成就鱼",
         "display_item": "name",
         "items": {
-          "type": {"description": "目标类型", "type": "string", "default": "ocean"},
-          "name": {"description": "路线或成就鱼名称", "type": "string", "default": ""},
-          "lead_minutes": {"description": "提前分钟数", "type": "int", "default": 15},
-          "enabled": {"description": "启用", "type": "bool", "default": true}
+          "type": {
+            "description": "目标类型",
+            "type": "string",
+            "default": "ocean"
+          },
+          "name": {
+            "description": "路线或成就鱼名称",
+            "type": "string",
+            "default": ""
+          },
+          "lead_minutes": {
+            "description": "提前分钟数",
+            "type": "int",
+            "default": 15
+          },
+          "enabled": {
+            "description": "启用",
+            "type": "bool",
+            "default": true
+          }
         }
       },
       "gather": {
         "name": "限时采集物",
         "display_item": "name",
         "items": {
-          "type": {"description": "目标类型", "type": "string", "default": "gather"},
-          "name": {"description": "采集物名称", "type": "string", "default": ""},
-          "zone": {"description": "地图", "type": "string", "default": ""},
-          "et_window": {"description": "ET窗口，例如 02:00-04:00", "type": "string", "default": ""},
-          "lead_minutes": {"description": "提前分钟数", "type": "int", "default": 10},
-          "enabled": {"description": "启用", "type": "bool", "default": true}
+          "type": {
+            "description": "目标类型",
+            "type": "string",
+            "default": "gather"
+          },
+          "name": {
+            "description": "采集物名称",
+            "type": "string",
+            "default": ""
+          },
+          "zone": {
+            "description": "地图",
+            "type": "string",
+            "default": ""
+          },
+          "et_window": {
+            "description": "ET窗口，例如 02:00-04:00",
+            "type": "string",
+            "default": ""
+          },
+          "lead_minutes": {
+            "description": "提前分钟数",
+            "type": "int",
+            "default": 10
+          },
+          "enabled": {
+            "description": "启用",
+            "type": "bool",
+            "default": true
+          }
         }
       },
       "fish": {
         "name": "天气鱼",
         "display_item": "name",
         "items": {
-          "type": {"description": "目标类型", "type": "string", "default": "fish"},
-          "name": {"description": "鱼名称", "type": "string", "default": ""},
-          "zone": {"description": "钓场", "type": "string", "default": ""},
-          "et_window": {"description": "ET窗口，例如 18:00-20:00", "type": "string", "default": ""},
-          "lead_minutes": {"description": "提前分钟数", "type": "int", "default": 10},
-          "enabled": {"description": "启用", "type": "bool", "default": true}
+          "type": {
+            "description": "目标类型",
+            "type": "string",
+            "default": "fish"
+          },
+          "name": {
+            "description": "鱼名称",
+            "type": "string",
+            "default": ""
+          },
+          "zone": {
+            "description": "钓场",
+            "type": "string",
+            "default": ""
+          },
+          "et_window": {
+            "description": "ET窗口，例如 18:00-20:00",
+            "type": "string",
+            "default": ""
+          },
+          "lead_minutes": {
+            "description": "提前分钟数",
+            "type": "int",
+            "default": 10
+          },
+          "enabled": {
+            "description": "启用",
+            "type": "bool",
+            "default": true
+          }
         }
       }
     },

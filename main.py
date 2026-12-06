@@ -341,15 +341,12 @@ class FF14LogsPlugin(Star):
 
 /ff14 help　显示帮助
 /ff14 logs <角色> <服务器>　查询 FFLogs（兼容 /fflogs）
-/ff14 price <物品>　查询国服物价（兼容 /ff14 <物品>）
-/ff14 status　国服服务器状态（兼容 /ff14status）
-/ff14 news　最新国服公告（兼容 /ff14news）
-/ff14 maint　维护公告（兼容 /ff14maint）
+/ff14 price <物品>　查询国服最低单价前5个服务器（兼容 /ff14 <物品>）
 /ff14 wiki <关键词>　统一查询 FF14资料；回复 /ff14 wiki #编号 选择候选
 /ff14 patch [版本]　查询国服版本更新
 /ff14 ocean [路线/成就鱼]　查询未来3班海钓航班
 /ff14 fashion　查询本周时尚评鉴和80分方案
-/ff14 pvp　查询PvP轮换和本周地图图
+/ff14 pvp　查询PvP轮换和本周地图
 /ff14 events　查询当前及未来30天限时活动
 /ff14 calendar　生成综合日历图
 /ff14 subscribe　订阅后台提醒（群聊仅管理员）
@@ -357,7 +354,7 @@ class FF14LogsPlugin(Star):
 
     @filter.command("ff14")
     async def cmd_ff14(self, event: AstrMessageEvent):
-        """FF14 助手统一入口。用法：/ff14 help|logs|price|status|news|maint|wiki|patch|ocean|fashion|pvp|events|calendar|subscribe|unsubscribe"""
+        """FF14 助手统一入口。用法：/ff14 help|logs|price|wiki|patch|ocean|fashion|pvp|events|calendar|subscribe|unsubscribe"""
 
         rest = self._command_rest(event, "ff14")
         if not rest:
@@ -380,12 +377,6 @@ class FF14LogsPlugin(Star):
             yield event.plain_result(await self._query_fflogs(character_name, server_name))
         elif command == "price":
             yield event.plain_result(await self._price_result(argument))
-        elif command in {"status", "server"}:
-            yield event.plain_result(await self._status_result())
-        elif command == "news":
-            yield event.plain_result(await self._news_result())
-        elif command in {"maint", "maintenance"}:
-            yield event.plain_result(await self._maintenance_result())
         elif command == "wiki":
             yield event.plain_result(await self._wiki_result(event, argument))
         elif command == "patch":
@@ -421,27 +412,6 @@ class FF14LogsPlugin(Star):
             else:
                 yield event.plain_result(await self._price_result(rest))
 
-    @filter.command("ff14status")
-    async def cmd_ff14_status(self, event: AstrMessageEvent):
-        """查询 FF14 国服服务器状态。用法：/ff14status"""
-
-        yield event.plain_result("🔍 正在获取国服服务器状态...")
-        yield event.plain_result(await self._status_result())
-
-    @filter.command("ff14news")
-    async def cmd_ff14_news(self, event: AstrMessageEvent):
-        """查询 FF14 国服官网最新新闻。用法：/ff14news"""
-
-        yield event.plain_result("🔍 正在获取官方最新情报...")
-        yield event.plain_result(await self._news_result())
-
-    @filter.command("ff14maint")
-    async def cmd_ff14_maintenance(self, event: AstrMessageEvent):
-        """查询 FF14 国服维护公告。用法：/ff14maint"""
-
-        yield event.plain_result("🔍 正在获取维护公告...")
-        yield event.plain_result(await self._maintenance_result())
-
     async def _price_result(self, item_name: str) -> str:
         error = self._feature_error("price", "物价")
         if error:
@@ -453,36 +423,6 @@ class FF14LogsPlugin(Star):
             "查询物价",
             lambda: self.ffxiv.query_prices(item_name),
             "❌ 物价查询失败，请稍后重试或检查插件日志。",
-        )
-
-    async def _status_result(self) -> str:
-        error = self._feature_error("status", "服务器状态")
-        if error:
-            return error
-        return await self._run_query(
-            "查询服务器状态",
-            self.ffxiv.query_server_status,
-            "❌ 获取服务器状态失败，请稍后重试。",
-        )
-
-    async def _news_result(self) -> str:
-        error = self._feature_error("news", "官方新闻")
-        if error:
-            return error
-        return await self._run_query(
-            "查询官方新闻",
-            self.ffxiv.query_news,
-            "❌ 获取官方新闻失败，请稍后重试。",
-        )
-
-    async def _maintenance_result(self) -> str:
-        error = self._feature_error("maint", "维护公告")
-        if error:
-            return error
-        return await self._run_query(
-            "查询维护公告",
-            self.ffxiv.query_maintenance,
-            "❌ 获取维护公告失败，请稍后重试。",
         )
 
     async def _wiki_result(self, event: AstrMessageEvent, query: str) -> str:

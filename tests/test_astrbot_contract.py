@@ -59,7 +59,7 @@ def test_v2_routes_and_wiki_tool_are_declared():
                     if keyword.arg == "name" and isinstance(keyword.value, ast.Constant):
                         tool_names.add(keyword.value.value)
 
-    assert {"ff14", "ff14helps", "fflogs", "ff14status", "ff14news", "ff14maint"} <= command_names
+    assert {"ff14", "ff14helps", "fflogs"} == command_names
     assert {"search_fflogs", "search_ff14_wiki"} <= tool_names
 
 
@@ -69,9 +69,9 @@ def test_config_schema_and_metadata_version():
     )
     metadata = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
 
-    assert schema["news_count"]["type"] == "int"
-    assert schema["show_low_impact_maintenance"]["type"] == "bool"
-    assert "version: 2.1.0" in metadata
+    assert not {"proxy_url", "news_count", "show_low_impact_maintenance"} & schema.keys()
+    assert not {"status", "news", "maint"} & schema["feature_switches"]["items"].keys()
+    assert "version: 2.2.0" in metadata
     assert 'astrbot_version: ">=4.17,<5"' in metadata
     assert schema["client_secret"]["secret"] is True
     assert schema["feature_switches"]["items"]["wiki"]["default"] is True
