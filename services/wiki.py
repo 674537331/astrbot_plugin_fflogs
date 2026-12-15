@@ -6,17 +6,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
-from dataclasses import asdict, dataclass, field
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
 
+from .exchange import item_exchange
 from .schedule import CHINA_TZ, future_et_windows
-from .storage import JsonStore, get_plugin_data_dir
+from .storage import EntryCache, JsonStore, get_plugin_data_dir
 from .xivapi import XIVAPI_DOC_URL, XIVAPIRow, XIVAPIService
 
 WIKI_CACHE_VERSION = 2
@@ -28,7 +31,7 @@ DETAIL_FIELDS_BY_SHEET = {
         "ClassJobLevel,PreviousQuest@as(raw),IssuerStart.Name,IssuerStart.TerritoryType.Name"
     ),
     "Item": (
-        "Name,Description,ItemUICategory.Name,LevelItem,LevelEquip,"
+        "Name,Description,ItemUICategory.Name,LevelItem@as(raw),LevelEquip,"
         "ClassJobCategory.Name,EquipSlotCategory.Name,ItemAction.Name"
     ),
     "Achievement": "Name,Description,Points,Title.Name,Reward.Name",
@@ -136,8 +139,14 @@ class WikiService:
     ):
         self.config = config
         self.xivapi = xivapi or XIVAPIService(config, data_dir)
-        self.cache = JsonStore(get_plugin_data_dir(data_dir) / "xivapi" / "results.json")
-        self.last_error: str | None = None
+        directory = get_plugin_data_dir(data_dir) / "xivapi"
+        self.cache = EntryCache(directory / "answers", 256)
+        self._legacy = JsonStore(directory / "results.json")
+        self._error = ContextVar("wiki_error", default=None)
+
+    @property
+    def last_error(self):
+        return self._error.get()
 
     @staticmethod
     def _now_text() -> str:
@@ -147,37 +156,18 @@ class WikiService:
     def _cache_key(query: str) -> str:
         return re.sub(r"\s+", " ", query.strip()).casefold()
 
-    def _read_cache(self, query: str) -> tuple[list[WikiResult], str | None]:
-        payload = self.cache.read({})
-        if not isinstance(payload, dict):
-            return [], None
-        item = payload.get(self._cache_key(query))
+    async def _read_cache(self, key):
+        item = await self.cache.read(key)
+        if not item:
+            old = await asyncio.to_thread(self._legacy.read, {})
+            item = old.get(key) if isinstance(old, dict) else None
         if not isinstance(item, dict) or not isinstance(item.get("results"), list):
-            return [], None
-        cached_at = str(item.get("cached_at", "")) or None
-        results = []
-        for raw in item["results"]:
-            if isinstance(raw, dict):
-                try:
-                    results.append(WikiResult.from_dict({**raw, "cached_at": cached_at}))
-                except (TypeError, ValueError):
-                    continue
-        return results, cached_at
-
-    def _write_cache(self, query: str, results: list[WikiResult]) -> None:
-        payload = self.cache.read({})
-        if not isinstance(payload, dict):
-            payload = {}
-        cached_at = self._now_text()
-        payload[self._cache_key(query)] = {
-            "version": WIKI_CACHE_VERSION,
-            "cached_at": cached_at,
-            "results": [
-                {**result.to_dict(), "cached_at": cached_at}
-                for result in results[:5]
-            ],
-        }
-        self.cache.write(payload)
+            return []
+        return [
+            WikiResult.from_dict({**r, "cached_at": item.get("cached_at")})
+            for r in item["results"]
+            if isinstance(r, dict)
+        ]
 
     @staticmethod
     def _trim_summary(value: str) -> str:
@@ -288,7 +278,7 @@ class WikiService:
                 if value and value not in {"0", "[]"}:
                     details[label] = value
             for label, key in (
-                ("装等", "LevelItem"),
+                ("装等", "LevelItem@as(raw)" if "LevelItem@as(raw)" in fields else "LevelItem"),
                 ("装备等级", "LevelEquip"),
                 ("等级", "ClassJobLevel"),
                 ("采集等级", "Level"),
@@ -302,9 +292,13 @@ class WikiService:
                 if value not in ("", None, [], [0, 0]):
                     details[label] = str(value)
             if page_type in {"收藏", "成就", "任务", "天气鱼", "限时采集"} and not description:
-                details.setdefault("资料状态", "XIVAPI资料不完整：当前字段未提供短摘要，未进行猜测。")
+                details.setdefault(
+                    "资料状态", "XIVAPI资料不完整：当前字段未提供短摘要，未进行猜测。"
+                )
             if page_type in {"天气鱼", "限时采集"}:
-                details.setdefault("资料状态", "XIVAPI资料不完整：时间、地点或前置条件需更多数据字段。")
+                details.setdefault(
+                    "资料状态", "XIVAPI资料不完整：时间、地点或前置条件需更多数据字段。"
+                )
             summary = cls._trim_summary(description)
             if not summary:
                 summary = f"XIVAPI v2 已找到{page_type}“{title}”的数据行。"
@@ -386,73 +380,91 @@ class WikiService:
             source_url=str(page.get("fullurl", page.get("url", ""))),
         )
 
+    def _cached_at(self):
+        stamp = getattr(self.xivapi, "last_cached_at", None)
+        if stamp:
+            return datetime.fromtimestamp(stamp, CHINA_TZ).isoformat(timespec="seconds")
+        return None
+
+    async def detail(self, result: WikiResult) -> WikiResult:
+        api = self.xivapi
+        fields = DETAIL_FIELDS_BY_SHEET.get(result.sheet)
+        if result.row_id is None or not fields or not callable(getattr(api, "get_row", None)):
+            return result
+
+        async def fetch_row():
+            row = await api.get_row(result.sheet, result.row_id, fields)
+            return row, self._cached_at()
+
+        async def fetch_exchange():
+            if result.sheet != "Item" or not isinstance(api, XIVAPIService):
+                return "", None
+            text = await item_exchange(api, result.row_id, result.api_version)
+            return text, self._cached_at()
+
+        details, exchange = await asyncio.gather(
+            fetch_row(), fetch_exchange(), return_exceptions=True
+        )
+        if isinstance(details, tuple):
+            row, stamp = details
+            if (
+                row
+                and (row.sheet, row.row_id) == (result.sheet, result.row_id)
+                and row.fields.get("Name")
+            ):
+                result = replace(self._make_result(row), cached_at=stamp or result.cached_at)
+        else:
+            logger.warning("FF14 详情读取失败：%s", type(details).__name__)
+        if isinstance(exchange, tuple) and exchange[0]:
+            result = replace(
+                result, acquisition=exchange[0], cached_at=result.cached_at or exchange[1]
+            )
+        return result
+
     async def _fetch_remote(self, query: str, limit: int) -> list[WikiResult]:
         rows = await self.xivapi.search_rows(query, limit)
-        search_cached_at = (
-            getattr(self.xivapi, "last_cached_at", None)
-            if getattr(self.xivapi, "last_result_from_cache", False)
-            else None
-        )
-        exact_rows = [
-            row
-            for row in rows
-            if str(_value(row.fields, "Name", "")).casefold() == query.casefold()
-        ]
-        if len(exact_rows) == 1:
-            row = exact_rows[0]
-            get_row = getattr(self.xivapi, "get_row", None)
-            fields = DETAIL_FIELDS_BY_SHEET.get(row.sheet)
-            if callable(get_row) and fields:
-                detailed = await get_row(row.sheet, row.row_id, fields)
-                if detailed:
-                    rows = [detailed if candidate.row_id == row.row_id else candidate for candidate in rows]
-        results = [self._make_result(row) for row in rows[:limit]]
-        cached_at = search_cached_at
-        if not cached_at and getattr(self.xivapi, "last_result_from_cache", False):
-            cached_at = getattr(self.xivapi, "last_cached_at", None)
-        if cached_at:
-            cached_text = datetime.fromtimestamp(cached_at, timezone.utc).astimezone(
-                CHINA_TZ,
-            ).isoformat(timespec="seconds")
-            results = [
-                WikiResult(**{**result.__dict__, "cached_at": cached_text})
-                for result in results
-            ]
+        results = [replace(self._make_result(r), cached_at=self._cached_at()) for r in rows[:limit]]
+        exact = [i for i, r in enumerate(results) if r.title.casefold() == query.casefold()]
+        if len(exact) == 1 or len(results) == 1:
+            idx = exact[0] if exact else 0
+            results[idx] = await self.detail(results[idx])
         return results
 
     async def search_ff14_wiki(self, query: str, limit: int = 5) -> list[WikiResult]:
-        """Search XIVAPI v2 and return at most five structured short results."""
-
         query = re.sub(r"\s+", " ", query.strip())
+        key = self._cache_key(query)
+        self._error.set(None)
+        if not query:
+            return []
         try:
             limit = min(max(int(limit), 1), 5)
         except (TypeError, ValueError):
             limit = 5
-        if not query:
-            self.last_error = None
+        async with self.cache.lock(key):
+            try:
+                results = await self._fetch_remote(query, 5)
+            except Exception as exc:
+                logger.warning("XIVAPI资料查询失败：%s", type(exc).__name__)
+                results = []
+                self._error.set(f"XIVAPI v2 暂时不可用：{type(exc).__name__}")
+            if results:
+                if not any(r.cached_at for r in results):
+                    raw = [r.to_dict() for r in results]
+                    previous = await self.cache.read(key)
+                    if previous.get("results") != raw:
+                        await self.cache.write(
+                            key,
+                            {
+                                "version": WIKI_CACHE_VERSION,
+                                "cached_at": self._now_text(),
+                                "results": raw,
+                            },
+                        )
+                return results[:limit]
+            self._error.set(self.last_error or getattr(self.xivapi, "last_error", None))
+            if self.last_error:
+                return (await self._read_cache(key))[:limit]
             return []
-        cached, cached_at = self._read_cache(query)
-        self.last_error = None
-        try:
-            results = await self._fetch_remote(query, limit)
-        except Exception as exc:
-            logger.warning("XIVAPI资料查询失败：%s", type(exc).__name__)
-            results = []
-            self.last_error = f"XIVAPI v2 暂时不可用：{type(exc).__name__}"
-        if results:
-            if not any(result.cached_at for result in results):
-                self._write_cache(query, results)
-            return results[:limit]
-        api_error = getattr(self.xivapi, "last_error", None)
-        if api_error:
-            self.last_error = api_error
-        if cached:
-            self.last_error = self.last_error or "XIVAPI v2 暂时不可用，已返回缓存。"
-            return [
-                WikiResult(**{**result.__dict__, "cached_at": cached_at})
-                for result in cached[:limit]
-            ]
-        return []
 
     @staticmethod
     def _format_single(result: WikiResult) -> str:
@@ -488,11 +500,7 @@ class WikiService:
             return f"❌ FF14资料中没有找到“{query}”的候选词条。"
         if len(results) == 1:
             return WikiService._format_single(results[0])
-        exact = [
-            result
-            for result in results
-            if result.title.casefold() == query.casefold()
-        ]
+        exact = [result for result in results if result.title.casefold() == query.casefold()]
         if len(exact) == 1:
             return WikiService._format_single(exact[0])
         lines = [f"🔎 “{query}”有多个候选词条，请在5分钟内回复 /ff14 wiki #编号："]

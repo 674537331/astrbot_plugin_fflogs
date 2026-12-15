@@ -228,7 +228,7 @@ def test_quest_graph_can_provide_progress_from_cached_csv(tmp_path, monkeypatch)
     async def scenario():
         service = QuestGraphService({}, tmp_path)
         progress = await service.progress_for("舞台上最悲惨的演员")
-        assert "主线约第 2/2 条" in progress
+        assert "不完整" in progress and "%" not in progress
 
     asyncio.run(scenario())
 
@@ -242,7 +242,7 @@ def test_quest_graph_uses_versioned_msq_endpoint_and_rejects_side_quests(tmp_pat
         "#,Name,Id,Expansion,PreviousQuest[0],Type\n"
         "1,起点,Root,0,0,0\n"
         "2,5.0任务,Shadow,3,1,0\n"
-        "70970,当前主线终点,KinGmj109,5,2,0\n"
+        "70970,雾中奇境,KinGmj109,5,2,0\n"
         "71014,支线任务,KinGml104,5,2,0\n",
         encoding="utf-8",
     )

@@ -7,8 +7,10 @@ does not redistribute the large CSV.
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,9 +20,11 @@ from astrbot.api import logger
 
 from .http import create_http_client
 from .storage import JsonStore, get_plugin_data_dir
-from .xivapi import SEARCH_FIELDS, XIVAPIService
+from .xivapi import XIVAPIService
 
-QUEST_CSV_URL = "https://raw.githubusercontent.com/thewakingsands/ffxiv-datamining-cn/master/Quest.csv"
+QUEST_CSV_URL = (
+    "https://raw.githubusercontent.com/thewakingsands/ffxiv-datamining-cn/master/Quest.csv"
+)
 QUEST_CACHE_MAX_AGE = timedelta(days=7)
 
 # Quest.csv's Type=0 is not a main-scenario flag.  It also contains side
@@ -30,15 +34,32 @@ QUEST_CACHE_MAX_AGE = timedelta(days=7)
 # new endpoint when the CN data source publishes a new main-scenario patch;
 # guessing from the largest quest ID would re-introduce side quests.
 MAIN_SCENARIO_TERMINALS = (
+    ("7.56", "71014", "循风而行"),
+    ("7.5", "71010", "天际的行路"),
     ("7.4", "70970", "雾中奇境"),
     ("7.3", "70909", "明日的路标"),
 )
 
 # XIVAPI exposes the expansion/quest chapter, but not a stable patch-number
 # field.  These are reviewed main-scenario endpoints from the CN data and are
-# deliberately kept as an explicit manifest.  A missing endpoint is skipped;
+# deliberately kept as an explicit manifest.  A missing endpoint stops patch estimation;
 # the service never infers a patch from row IDs or level values.
 MAIN_SCENARIO_PATCH_TERMINALS = {
+    "5": (
+        ("7.0", "70495", "金曦之遗辉"),
+        ("7.1", "70786", "与未知邂逅"),
+        ("7.2", "70842", "永久探求者"),
+        *reversed(MAIN_SCENARIO_TERMINALS),
+    ),
+    "4": (
+        ("6.0", "70000", "晓月之终途"),
+        ("6.1", "70071", "弗栗多的决断"),
+        ("6.2", "70136", "禁断的记忆"),
+        ("6.3", "70214", "天上欢庆，地下轰鸣"),
+        ("6.4", "70279", "负罪的王座"),
+        ("6.5", "70286", "光明的零点"),
+        ("6.55", "70289", "迈向明日的一步"),
+    ),
     "3": (
         ("5.0", "69190", "暗影之逆焰"),
         ("5.1", "69218", "纯白誓约、漆黑密约"),
@@ -75,6 +96,8 @@ class QuestGraphService:
         self.xivapi = xivapi or XIVAPIService(config, data_dir)
         self._records: list[dict[str, str]] | None = None
         self._source = ""
+        self._refresh_at = 0.0
+        self._lock = asyncio.Lock()
 
     @staticmethod
     def _api_records(rows: list[Any]) -> list[dict[str, str]]:
@@ -109,34 +132,32 @@ class QuestGraphService:
         return records
 
     async def _load_from_xivapi(self) -> list[dict[str, str]]:
-        cached = self.api_cache.read({})
+        cached = await asyncio.to_thread(self.api_cache.read, {})
         if isinstance(cached, dict) and isinstance(cached.get("records"), list):
             try:
                 age = datetime.now().timestamp() - float(cached.get("cached_at", 0))
             except (TypeError, ValueError):
                 age = QUEST_CACHE_MAX_AGE.total_seconds() + 1
-            if 0 <= age < QUEST_CACHE_MAX_AGE.total_seconds():
+            if 0 <= age < 21600:
                 records = [
                     {str(key): str(value) for key, value in record.items()}
                     for record in cached["records"]
                     if isinstance(record, dict)
                 ]
                 by_id = {record.get("#", ""): record for record in records}
-                if any(
-                    terminal_id in by_id
-                    for _, terminal_id, _ in MAIN_SCENARIO_TERMINALS
-                ):
+                if any(terminal_id in by_id for _, terminal_id, _ in MAIN_SCENARIO_TERMINALS):
                     return records
         rows = await self.xivapi.search_all_rows(
             MAIN_SCENARIO_API_QUERY,
             sheets=("Quest",),
-            fields=SEARCH_FIELDS,
+            fields="Name,PreviousQuest@as(raw),Expansion.Name,JournalGenre.Name",
         )
         records = self._api_records(rows)
         by_id = {record.get("#", ""): record for record in records}
         if not any(terminal_id in by_id for _, terminal_id, _ in MAIN_SCENARIO_TERMINALS):
             return []
-        self.api_cache.write(
+        await asyncio.to_thread(
+            self.api_cache.write,
             {
                 "cached_at": datetime.now().timestamp(),
                 "api_version": self.xivapi.last_api_version,
@@ -145,18 +166,23 @@ class QuestGraphService:
         )
         return records
 
+    def _local_csv(self, fresh=True):
+        if not self.path.exists():
+            return ""
+        if fresh and time.time() - self.path.stat().st_mtime >= QUEST_CACHE_MAX_AGE.total_seconds():
+            return ""
+        return self.path.read_text(encoding="utf-8-sig")
+
     async def _download_if_needed(self) -> str:
-        if self.path.exists():
-            modified = datetime.fromtimestamp(self.path.stat().st_mtime)
-            if datetime.now() - modified < QUEST_CACHE_MAX_AGE:
-                return self.path.read_text(encoding="utf-8-sig")
+        content = await asyncio.to_thread(self._local_csv)
+        if content:
+            return content
         async with create_http_client(self.config, timeout=30.0) as client:
             response = await client.get(QUEST_CSV_URL)
             response.raise_for_status()
             content = response.content
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_bytes(content)
-        return content.decode("utf-8-sig")
+        await asyncio.to_thread(self.path.write_bytes, content)
+        return await asyncio.to_thread(content.decode, "utf-8-sig")
 
     @staticmethod
     def _parse_csv(content: str) -> list[dict[str, str]]:
@@ -174,7 +200,14 @@ class QuestGraphService:
             return []
         indices: dict[str, int] = {}
         for index, header in enumerate(headers):
-            if header and header not in indices:
+            if header in {
+                "#",
+                "Name",
+                "Expansion",
+                "Type",
+                "Id",
+                "JournalGenre",
+            } or header.startswith("PreviousQuest["):
                 indices[header] = index
         records = []
         rows_after_header = reader
@@ -193,31 +226,38 @@ class QuestGraphService:
         return records
 
     async def _load(self) -> list[dict[str, str]]:
-        if self._records is not None:
+        async with self._lock:
+            if self._records is not None and time.monotonic() < self._refresh_at:
+                return self._records
+            try:
+                records = await self._load_from_xivapi()
+                if records:
+                    self._records = records
+                    self._source = "XIVAPI v2"
+                    self._refresh_at = time.monotonic() + 21600
+                    return records
+            except Exception as exc:
+                logger.warning("主线任务图暂不可用：%s", type(exc).__name__)
+            try:
+                content = await self._download_if_needed()
+                records = await asyncio.to_thread(self._parse_csv, content)
+                if records:
+                    self._records = records
+                    self._source = "Quest.csv"
+                    self._refresh_at = time.monotonic() + 21600
+                    return records
+            except (OSError, httpx.HTTPError, UnicodeError, csv.Error) as exc:
+                logger.warning("国服 Quest.csv 暂不可用：%s", type(exc).__name__)
+                if not self._records:
+                    try:
+                        content = await asyncio.to_thread(self._local_csv, False)
+                        self._records = await asyncio.to_thread(self._parse_csv, content)
+                        self._source = "Quest.csv缓存"
+                    except (OSError, UnicodeError, csv.Error):
+                        pass
+            self._refresh_at = time.monotonic() + 120
+            self._records = self._records or []
             return self._records
-        try:
-            records = await self._load_from_xivapi()
-            if records:
-                self._records = records
-                self._source = "XIVAPI v2"
-                return records
-        except Exception as exc:
-            logger.warning("加载 XIVAPI v2 主线任务图失败: %s", type(exc).__name__)
-        try:
-            content = await self._download_if_needed()
-            self._records = self._parse_csv(content)
-            self._source = "Quest.csv"
-        except (OSError, httpx.HTTPError, UnicodeError, csv.Error) as exc:
-            logger.warning("加载国服 Quest.csv 失败: %s", type(exc).__name__)
-            if self.path.exists():
-                self._records = self._parse_csv(
-                    self.path.read_text(encoding="utf-8-sig"),
-                )
-                self._source = "Quest.csv缓存"
-            else:
-                self._records = []
-                self._source = ""
-        return self._records
 
     @staticmethod
     def _is_quest_record(record: dict[str, str]) -> bool:
@@ -263,7 +303,7 @@ class QuestGraphService:
     ) -> list[dict[str, str]]:
         for _version, terminal_id, _title in MAIN_SCENARIO_TERMINALS:
             terminal = by_id.get(terminal_id)
-            if terminal:
+            if terminal and terminal.get("Name") == _title:
                 return cls._walk_back(terminal, by_id)
         return []
 
@@ -289,8 +329,7 @@ class QuestGraphService:
     ) -> tuple[str, str]:
         expansion = candidate.get("Expansion", "")
         position_by_id = {
-            record.get("#", ""): index
-            for index, record in enumerate(expansion_chain, start=1)
+            record.get("#", ""): index for index, record in enumerate(expansion_chain, start=1)
         }
         candidate_position = position_by_id.get(candidate.get("#", ""))
         if not candidate_position:
@@ -298,8 +337,11 @@ class QuestGraphService:
         terminals = []
         for version, row_id, title in self._patch_terminals(expansion):
             terminal_position = position_by_id.get(row_id)
-            if terminal_position:
-                terminals.append((version, terminal_position, title))
+            if not terminal_position or (
+                title and expansion_chain[terminal_position - 1].get("Name") != title
+            ):
+                break
+            terminals.append((version, terminal_position, title))
         terminals.sort(key=lambda item: item[1])
         start = 1
         for version, end, _title in terminals:
@@ -327,58 +369,46 @@ class QuestGraphService:
         query: str,
         records: list[dict[str, str]],
     ) -> dict[str, str] | None:
-        exact = [
-            record
-            for record in records
-            if record.get("Name", "").casefold() == query
-        ]
-        if exact:
-            return exact[0]
-        return next(
-            (
-                record
-                for record in records
-                if query and query in record.get("Name", "").casefold()
-            ),
-            None,
-        )
+        exact = [record for record in records if record.get("Name", "").casefold() == query]
+        return exact[0] if len(exact) == 1 else None
 
-    async def progress_for(self, query: str) -> str:
+    async def progress_for(self, query: str, row_id: int | None = None) -> str:
         records = await self._load()
         quest_records = [record for record in records if self._is_quest_record(record)]
-        by_id = {
-            record.get("#", ""): record
-            for record in quest_records
-            if record.get("#")
-        }
+        by_id = {record.get("#", ""): record for record in quest_records if record.get("#")}
         query = query.strip().casefold()
         chain = self._known_mainline_chain(by_id)
-        anchored = bool(chain)
-        if not chain:
-            # Older cached snapshots and small unit fixtures may not contain
-            # a known endpoint.  Keep the useful predecessor-chain fallback,
-            # but never use the size of the Type=0 table as a denominator.
-            candidate = self._find_quest(query, quest_records)
+        # The CN JournalCategory search omits the starting city's
+        # welcome quest. Its predecessor is explicitly empty in Quest.csv.
+        if chain and chain[0].get("#") == "66104" and self._previous_quest_id(chain[0]) == "66130":
+            chain.insert(0, {"#": "66130", "Name": "欢迎来到沙漠之都", "Expansion": "0"})
+            by_id["66130"] = chain[0]
+        if not chain or self._previous_quest_id(chain[0]) or len(chain) < 2:
+            candidate = (
+                by_id.get(str(row_id))
+                if row_id is not None
+                else self._find_quest(query, quest_records)
+            )
             if not candidate:
                 return ""
-            chain = self._walk_back(candidate, by_id)
-        candidate = self._find_quest(query, chain)
-        if not candidate:
-            # A normal side quest can be present in Quest.csv but absent from
-            # the anchored MSQ chain.  It must not be labelled as main story.
+            version = EXPANSION_NAMES.get(candidate.get("Expansion", ""), "")
+            return (
+                f"所属版本：{version}\n" if version else ""
+            ) + "主线进度数据不完整，无法确认起点和终点。"
+        candidate = by_id.get(str(row_id)) if row_id is not None else self._find_quest(query, chain)
+        if not candidate or candidate not in chain:
             return ""
 
         position = next(
-            index for index, record in enumerate(chain, start=1)
+            index
+            for index, record in enumerate(chain, start=1)
             if record.get("#") == candidate.get("#")
         )
         total = len(chain)
         percent = position / total * 100 if total else 0
         expansion = candidate.get("Expansion", "")
         expansion_name = EXPANSION_NAMES.get(expansion)
-        expansion_chain = [
-            record for record in chain if record.get("Expansion", "") == expansion
-        ]
+        expansion_chain = [record for record in chain if record.get("Expansion", "") == expansion]
         expansion_position = next(
             (
                 index
@@ -392,34 +422,21 @@ class QuestGraphService:
         if expansion_name:
             lines.append(f"所属版本：{expansion_name}")
             major_label = f"{expansion_name.split(' ', 1)[0].split('.', 1)[0]}.x"
-        if anchored:
-            if expansion_name:
-                lines.append(
-                    f"大版本进度：{major_label} 约第 "
-                    f"{expansion_position}/{len(expansion_chain)} 条 "
-                    f"（{expansion_position / len(expansion_chain) * 100:.1f}%）；"
-                    f"当前版本主线约剩 {len(expansion_chain) - expansion_position} 条。"
-                )
-                patch_line, patch_note = self._patch_progress(candidate, expansion_chain)
-                if patch_line:
-                    lines.append(patch_line)
-                elif patch_note:
-                    lines.append(patch_note)
             lines.append(
-                f"主线约第 {position}/{total} 条（{percent:.1f}%）；"
-                f"按已知主线终点估算总序约剩 {remaining} 条。"
-            )
-        else:
-            lines.append(
-                f"主线约第 {position}/{total} 条（{percent:.1f}%）；"
-                "当前数据未找到已知主线终点，仅按前置链估算，未将支线总数计入分母。"
-            )
-        if expansion_position and expansion_name and not anchored:
-            lines.append(
-                f"大版本进度：{expansion_name.split(' ', 1)[0]} 内约第 "
+                f"大版本进度：{major_label} 约第 "
                 f"{expansion_position}/{len(expansion_chain)} 条 "
-                f"（{expansion_position / len(expansion_chain) * 100:.1f}%）。"
+                f"（{expansion_position / len(expansion_chain) * 100:.1f}%）；"
+                f"当前版本主线约剩 {len(expansion_chain) - expansion_position} 条。"
             )
+            patch_line, patch_note = self._patch_progress(candidate, expansion_chain)
+            if patch_line:
+                lines.append(patch_line)
+            elif patch_note:
+                lines.append(patch_note)
+        lines.append(
+            f"主线约第 {position}/{total} 条（{percent:.1f}%）；"
+            f"按已知主线终点估算总序约剩 {remaining} 条。"
+        )
         source_note = self._source or "运行时任务图"
         lines.append(f"数据来源：{source_note}；百分比表示任务顺序位置，不表示角色实际完成度。")
         return "\n".join(lines)
