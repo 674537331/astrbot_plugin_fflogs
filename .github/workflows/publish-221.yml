@@ -1,0 +1,16 @@
+name: Publish v2.2.1
+on:
+  push:
+    branches: [release/v2.2.1]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == '674537331/astrbot_plugin_fflogs'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish verified master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v2.2.1 --repo "$GITHUB_REPOSITORY" --target c8d1928eacd1013a1889cba6c0042abbee913d66 --title 'FF14 助手 v2.2.1' --notes '六个服务统一使用 AstrBot logger，清理合区前的物价截图与历史文案。物价继续按国服各服务器最低单价显示前五名。'
