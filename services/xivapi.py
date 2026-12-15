@@ -53,7 +53,7 @@ SEARCH_SHEETS = (
 
 SEARCH_FIELDS = (
     "Name,Description,Text,Expansion.Name,JournalGenre.Name,"
-    "JournalGenre.JournalCategory.Name,ItemUICategory.Name,LevelItem@as(raw),LevelEquip,"
+    "JournalGenre.JournalCategory.Name,ItemUICategory.Name,LevelItem@as(raw),LevelEquip,EquipSlotCategory@as(raw),"
     "ClassJobCategory.Name,ClassJobLevel,PreviousQuest@as(raw)"
 )
 

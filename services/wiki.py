@@ -32,7 +32,7 @@ DETAIL_FIELDS_BY_SHEET = {
     ),
     "Item": (
         "Name,Description,ItemUICategory.Name,LevelItem@as(raw),LevelEquip,"
-        "ClassJobCategory.Name,EquipSlotCategory.Name,ItemAction.Name"
+        "ClassJobCategory.Name,EquipSlotCategory@as(raw)"
     ),
     "Achievement": "Name,Description,Points,Title.Name,Reward.Name",
     "Mount": "Name,Description,Item.Name",
@@ -231,8 +231,16 @@ class WikiService:
         if sheet in {"GilShop", "SpecialShop"}:
             return "商店"
         category = _relation_name(fields, "ItemUICategory")
-        if any(word in category for word in ("武器", "防具", "盾")) or _value(fields, "LevelEquip"):
+        # Food and materials can also have a non-zero LevelEquip.
+        slot = fields.get("EquipSlotCategory@as(raw)", fields.get("EquipSlotCategory"))
+        if isinstance(slot, dict):
+            slot = slot.get("row_id", slot.get("value"))
+        if (isinstance(slot, int) and slot > 0) or (
+            slot is None and any(word in category for word in ("武器", "防具", "盾"))
+        ):
             return "装备"
+        if category in ("食品", "药品"):
+            return category
         if any(word in category for word in ("素材", "材料")):
             return "材料"
         return "普通"
@@ -274,7 +282,10 @@ class WikiService:
                 ("地图", "TerritoryType"),
                 ("职业", "ClassJobCategory"),
             ):
-                value = _relation_name(fields, key) or str(fields.get(key, "")).strip()
+                raw = fields.get(key)
+                value = _relation_name(fields, key)
+                if not value and isinstance(raw, (str, int)):
+                    value = str(raw).strip()
                 if value and value not in {"0", "[]"}:
                     details[label] = value
             for label, key in (
@@ -288,8 +299,12 @@ class WikiService:
                 ("前置鱼", "Predator"),
                 ("大鱼尺寸", "BigFishSize"),
             ):
+                if label in ("装等", "装备等级") and page_type != "装备":
+                    continue
                 value = _value(fields, key)
-                if value not in ("", None, [], [0, 0]):
+                if isinstance(value, list):
+                    value = "、".join(str(v) for v in value if v and isinstance(v, (str, int)))
+                if value not in ("", None, 0):
                     details[label] = str(value)
             if page_type in {"收藏", "成就", "任务", "天气鱼", "限时采集"} and not description:
                 details.setdefault(

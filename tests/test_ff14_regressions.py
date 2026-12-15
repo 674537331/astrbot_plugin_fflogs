@@ -349,3 +349,30 @@ def test_fashion_network_failure_never_recovers_an_expired_week(tmp_path, monkey
     )
     reply = asyncio.run(service.query())
     assert not reply.confirmed and reply.week == "500" and "旧" not in str(reply)
+
+
+def test_equipment_needs_an_actual_slot_not_just_a_level():
+    from services.xivapi import XIVAPIRow
+
+    fields = {
+        "Name": "雪峰蛋糕",
+        "ItemUICategory": {"fields": {"Name": "食品"}},
+        "ClassJobCategory": {"row_id": 0, "fields": {"Name": ""}},
+        "LevelEquip": 1,
+        "LevelItem@as(raw)": 15,
+        "EquipSlotCategory@as(raw)": 0,
+    }
+    cake = WikiService._make_result(XIVAPIRow("Item", 4729, 1, fields))
+    assert cake.page_type == "食品"
+    assert not {"职业", "装备等级", "装等"} & cake.details.keys()
+    fields.update(
+        {
+            "Name": "王国黄铜椭圆笔",
+            "ItemUICategory": {"fields": {"Name": "画笔"}},
+            "LevelEquip": 100,
+            "LevelItem@as(raw)": 780,
+            "EquipSlotCategory@as(raw)": 13,
+        }
+    )
+    brush = WikiService._make_result(XIVAPIRow("Item", 49524, 1, fields))
+    assert brush.page_type == "装备" and brush.details["装等"] == "780"
