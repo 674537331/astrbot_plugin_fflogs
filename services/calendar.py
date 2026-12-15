@@ -53,7 +53,9 @@ h2{font-size:19px;margin:0 0 8px;color:#ffd479}.section p{margin:5px 0;font-size
 """
 
 
-def _configured_or_default(config: dict[str, Any], key: str, defaults: tuple[str, ...]) -> list[str]:
+def _configured_or_default(
+    config: dict[str, Any], key: str, defaults: tuple[str, ...]
+) -> list[str]:
     if key not in config:
         return list(defaults)
     value = config.get(key)
@@ -106,7 +108,8 @@ def build_calendar_data(
         current_frontline = pvp.current_frontline(current)
         lines = [f"当前纷争前线：{current_frontline.name}"]
         lines.extend(
-            f"{entry.start_at:%m-%d} {entry.name}" for entry in pvp.weekly_frontline(current)
+            f"{entry.start_at:%m-%d %H:%M}–{entry.end_at:%m-%d %H:%M} {entry.name}"
+            for entry in pvp.weekly_frontline(current)
         )
         sections.append({"key": "pvp", "title": "PvP轮换", "lines": lines})
     if "events" in chosen:

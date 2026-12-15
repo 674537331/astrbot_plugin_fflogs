@@ -39,7 +39,7 @@ def test_pvp_rotation_has_current_map_and_weekly_calendar():
     weekly = service.weekly_frontline(now)
 
     assert current.end_at - current.start_at == timedelta(days=1)
-    assert cc.end_at - cc.start_at == timedelta(minutes=90)
+    assert cc.end_at - cc.start_at == timedelta(minutes=60)
     assert len(weekly) == 7
     assert service.upcoming_cc(now, 4)[0].start_at <= now
 

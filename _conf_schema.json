@@ -273,7 +273,17 @@
             "default": ""
           },
           "zone": {
-            "description": "钓场",
+            "description": "钓场或地图全名，例如拉诺西亚低地",
+            "type": "string",
+            "default": ""
+          },
+          "weather": {
+            "description": "目标天气，例如小雨",
+            "type": "string",
+            "default": ""
+          },
+          "previous_weather": {
+            "description": "前置天气，留空表示不限",
             "type": "string",
             "default": ""
           },

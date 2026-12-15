@@ -12,10 +12,14 @@ from .ffxiv import EventItem
 from .ocean import OceanService
 from .pvp import PvpService
 from .schedule import (
+    ET_SPEED,
     future_et_windows,
     next_daily_reset,
     next_weekly_reset,
     normalize_now,
+    parse_et_window,
+    weather_matches,
+    weather_tables,
 )
 
 DEFAULT_LEADS = {
@@ -74,6 +78,41 @@ def _current_or_next_pvp_weekly(now: datetime) -> datetime:
     return target
 
 
+def target_issue(target: dict, ocean: OceanService) -> str:
+    kind = target.get("type") or target.get("__template_key")
+    name = str(target.get("name", "")).strip()
+    if not name:
+        return "目标名为空"
+    if kind == "ocean":
+        return "" if ocean.matching_routes(name) else "航线未识别"
+    if kind not in ("fish", "gather"):
+        return "类型未识别"
+    if not parse_et_window(str(target.get("et_window") or target.get("window") or "")):
+        return "ET 时间无效"
+    if kind == "fish":
+        key = weather_tables().get("zones", {}).get(str(target.get("zone", "")).strip())
+        if not key:
+            return "钓场或地图未识别"
+        names = {row[0] for row in weather_tables()["rates"][key]}
+        if str(target.get("weather", "")).strip() not in names:
+            return "目标天气缺失或无效"
+        if str(target.get("previous_weather", "")).strip() not in names | {""}:
+            return "前置天气无效"
+    return ""
+
+
+def fish_start(
+    zone: str, start: datetime, end: datetime, weather: str, prior: str
+) -> datetime | None:
+    point = start
+    step = 8 * 3600 / ET_SPEED
+    while point < end:
+        if weather_matches(zone, point, weather, prior):
+            return point
+        point = datetime.fromtimestamp((int(point.timestamp() // step) + 1) * step, tz=start.tzinfo)
+    return None
+
+
 def build_reminder_events(
     config: dict[str, Any],
     pvp: PvpService,
@@ -81,6 +120,7 @@ def build_reminder_events(
     events: list[EventItem] | None = None,
     fashion: FashionReport | None = None,
     now: datetime | None = None,
+    last_checked_at: datetime | None = None,
 ) -> list[ReminderEvent]:
     current = normalize_now(now)
     enabled = reminder_types(config)
@@ -149,48 +189,59 @@ def build_reminder_events(
         target_type = str(
             target.get("type") or target.get("__template_key") or "",
         ).strip()
-        if target_type not in enabled:
+        if (
+            target_type not in enabled
+            or not target.get("enabled", True)
+            or target_issue(target, ocean)
+        ):
             continue
-        name = str(target.get("name", "未命名目标"))
-        if not name.strip():
-            continue
-        if not target.get("enabled", True):
-            continue
+        name = str(target["name"]).strip()
+        lead = timedelta(minutes=_lead(target, target_type))
+        previous = (
+            normalize_now(last_checked_at) if last_checked_at else current - timedelta(minutes=1)
+        )
+        earliest = max(previous, current - timedelta(minutes=15)) + lead
         if target_type == "ocean":
-            for voyage in ocean.future_voyages(name, current, 3):
-                lead = _lead(target, target_type)
+            for voyage in ocean.future_voyages(name, earliest, 1):
+                if voyage.depart_at < current - timedelta(minutes=1):
+                    continue
                 output.append(
                     ReminderEvent(
-                        event_id=f"ocean:{name}:{voyage.depart_at.isoformat()}",
-                        reminder_type=target_type,
-                        title=f"海钓：{name}",
-                        trigger_at=voyage.depart_at - timedelta(minutes=lead),
-                        target_at=voyage.depart_at,
-                        message=f"海钓航班将在 {voyage.depart_at:%m-%d %H:%M} 出发：{voyage.route}。",
-                    ),
+                        f"ocean:{name}:{voyage.depart_at.isoformat()}",
+                        "ocean",
+                        f"海钓：{name}",
+                        voyage.depart_at - lead,
+                        voyage.depart_at,
+                        f"海钓航班 {voyage.depart_at:%m-%d %H:%M} 出发：{voyage.route}。",
+                    )
                 )
-                break
-        elif target_type in {"gather", "fish"}:
+        else:
             et_range = str(target.get("et_window") or target.get("window") or "")
-            zone = str(target.get("zone", "未知区域"))
-            windows = future_et_windows(et_range, current, 3)
-            if target_type == "fish" and not target.get("weather"):
-                # A time-only fish target is not enough to make a weather-fish
-                # reminder. Do not silently turn an unknown weather table into
-                # a false positive.
-                continue
-            for start_at, end_at, et_text in windows:
-                lead = _lead(target, target_type)
+            zone = str(target.get("zone", "")).strip()
+            # Include ongoing ET windows if a change of weather opens a fish window.
+            base = earliest - timedelta(minutes=70) if target_type == "fish" else earliest
+            for start, end, label in future_et_windows(et_range, base, 3):
+                if end <= current:
+                    continue
+                condition = ""
+                if target_type == "fish":
+                    weather = str(target["weather"]).strip()
+                    start = fish_start(
+                        zone, start, end, weather, str(target.get("previous_weather", "")).strip()
+                    )
+                    if not start or start <= earliest:
+                        continue
+                    condition = f" · {weather}"
                 suffix = "采集" if target_type == "gather" else "天气鱼"
                 output.append(
                     ReminderEvent(
-                        event_id=f"{target_type}:{name}:{start_at.isoformat()}",
-                        reminder_type=target_type,
-                        title=f"{suffix}：{name}",
-                        trigger_at=start_at - timedelta(minutes=lead),
-                        target_at=start_at,
-                        message=f"{zone}的{name}将在 {et_text}（北京时间 {start_at:%m-%d %H:%M}）进入窗口。",
-                    ),
+                        f"{target_type}:{zone}:{name}:{start.isoformat()}",
+                        target_type,
+                        f"{suffix}：{name}",
+                        start - lead,
+                        start,
+                        f"{zone}的{name} · {label}{condition}（北京时间 {start:%m-%d %H:%M}）进入窗口。",
+                    )
                 )
                 break
 

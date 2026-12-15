@@ -22,27 +22,33 @@ from astrbot.api import logger
 from .http import create_http_client
 from .schedule import CHINA_TZ, format_countdown, normalize_now
 
-PVP_ROTATION_VERSION = "2026.01"
-FRONTLINE_REFERENCE_DATE = datetime(2025, 7, 16, 23, 0, tzinfo=CHINA_TZ)
-CC_REFERENCE_DATE = datetime(2026, 1, 9, 23, 0, tzinfo=CHINA_TZ)
+PVP_ROTATION_VERSION = "7.5-cn"
+FRONTLINE_REFERENCE_DATE = datetime(2026, 4, 27, 23, tzinfo=CHINA_TZ)
+CC_REFERENCE_DATE = datetime(2026, 4, 28, 21, tzinfo=CHINA_TZ)
 FRONTLINE_INTERVAL = timedelta(days=1)
-CC_INTERVAL = timedelta(minutes=90)
-
+CC_INTERVAL = timedelta(minutes=60)
 FRONTLINE_MAPS = (
-    ("secure", "周边遗迹群（制压战）"),
+    ("seize", "尘封秘岩（争夺战）"),
+    ("secure", "周边遗迹群（阵地战）"),
+    ("naadam", "昂萨哈凯尔（竞争战）"),
+    ("triumph", "沃刻其特（演习战）"),
     ("seize", "尘封秘岩（争夺战）"),
     ("shatter", "荣誉野（碎冰战）"),
-    ("naadam", "昂萨尔·哈卡尔（阵地战）"),
+    ("naadam", "昂萨哈凯尔（竞争战）"),
+    ("triumph", "沃刻其特（演习战）"),
 )
 CC_MAPS = (
-    ("palaistra", "狼狱停船场"),
-    ("volcanic", "火山高原"),
-    ("castletown", "城塞遗迹群"),
-    ("bayside", "东岸"),
-    ("cloudnine", "云海"),
-    ("redsands", "红沙小径"),
+    ("palaistra", "角力学校"),
+    ("volcanic", "火山之心"),
+    ("bayside", "海岸斗场"),
+    ("cloudnine", "九霄云上"),
+    ("castletown", "机关大殿"),
+    ("harmonias", "休兵书库"),
+    ("redsands", "赤土红沙"),
 )
-MAP_IMAGE_BASE_URL = "https://raw.githubusercontent.com/ffxiv-wakeng/pvp-calendar/master/public/maps"
+MAP_IMAGE_BASE_URL = (
+    "https://raw.githubusercontent.com/ffxiv-wakeng/pvp-calendar/master/public/maps"
+)
 
 
 @dataclass(frozen=True)
@@ -229,7 +235,9 @@ class PvpService:
         elapsed = (now - reference).total_seconds()
         interval_seconds = interval.total_seconds()
         index = math.floor(elapsed / interval_seconds) % length
-        start = reference + timedelta(seconds=math.floor(elapsed / interval_seconds) * interval_seconds)
+        start = reference + timedelta(
+            seconds=math.floor(elapsed / interval_seconds) * interval_seconds
+        )
         return index, start, start + interval
 
     def current_frontline(self, now: datetime | None = None) -> RotationEntry:
@@ -263,23 +271,11 @@ class PvpService:
             hour=23,
         )
         entries = []
-        maps = self.frontline_maps()
-        reference = self.frontline_reference()
-        interval = self.frontline_interval()
-        for index in range(7):
-            start = week_start + timedelta(days=index)
-            map_id, name = maps[
-                self._rotation_index(start + timedelta(seconds=1), reference, interval, len(maps))[0]
-            ]
-            entries.append(
-                RotationEntry(
-                    map_id,
-                    name,
-                    start,
-                    start + timedelta(days=1),
-                    self.image_url(map_id),
-                ),
-            )
+        point = week_start
+        while point < week_start + timedelta(days=7) and len(entries) < 28:
+            entry = self.current_frontline(point)
+            entries.append(entry)
+            point = entry.end_at
         return entries
 
     def upcoming_cc(self, now: datetime | None = None, count: int = 4) -> list[RotationEntry]:
@@ -309,11 +305,11 @@ class PvpService:
         lines = [
             f"⚔️ PvP 轮换（算法 {self.rotation_version()}）",
             f"纷争前线：{frontline.name}",
-            f"距离 23:00 换图：{format_countdown(frontline.end_at - current)}",
+            f"距离 {frontline.end_at:%H:%M} 换图：{format_countdown(frontline.end_at - current)}",
             "本周每日纷争前线：",
         ]
         for entry in self.weekly_frontline(current):
-            lines.append(f"  {entry.start_at:%m-%d} {entry.name}")
+            lines.append(f"  {entry.start_at:%m-%d %H:%M}–{entry.end_at:%m-%d %H:%M} {entry.name}")
         lines.append(f"当前水晶冲突：{cc.name}（至 {cc.end_at:%H:%M}）")
         lines.append("后续水晶冲突：")
         for entry in self.upcoming_cc(current, 4)[1:]:
