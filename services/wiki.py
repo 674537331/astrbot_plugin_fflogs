@@ -393,7 +393,10 @@ class WikiService:
             return result
 
         async def fetch_row():
-            row = await api.get_row(result.sheet, result.row_id, fields)
+            options = (
+                {"expected_version": result.api_version} if isinstance(api, XIVAPIService) else {}
+            )
+            row = await api.get_row(result.sheet, result.row_id, fields, **options)
             return row, self._cached_at()
 
         async def fetch_exchange():
@@ -464,6 +467,12 @@ class WikiService:
             self._error.set(self.last_error or getattr(self.xivapi, "last_error", None))
             if self.last_error:
                 return (await self._read_cache(key))[:limit]
+            # A confirmed empty result supersedes any previous positive answer.
+            if (await self.cache.read(key)).get("results") != []:
+                await self.cache.write(
+                    key,
+                    {"version": WIKI_CACHE_VERSION, "cached_at": self._now_text(), "results": []},
+                )
             return []
 
     @staticmethod

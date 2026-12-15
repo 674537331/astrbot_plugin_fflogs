@@ -153,7 +153,10 @@ class XIVAPIService:
                 for raw in entry["rows"]
                 if isinstance(raw, dict) and (r := XIVAPIRow.from_dict(raw))
             ]
-            if len(rows) != len(entry["rows"]):
+            version = entry.get("api_version")
+            if len(rows) != len(entry["rows"]) or (
+                version and any(r.api_version and r.api_version != version for r in rows)
+            ):
                 return None, []
             return timestamp, rows
         except (KeyError, ValueError, TypeError, OverflowError):
@@ -214,7 +217,11 @@ class XIVAPIService:
                         await asyncio.sleep(max(delay, 0.05))
                         continue
                     response.raise_for_status()
-                    payload = response.json()
+                    payload = (
+                        await asyncio.to_thread(response.json)
+                        if len(response.content) > 262144
+                        else response.json()
+                    )
                     if not isinstance(payload, dict):
                         raise XIVAPIError("XIVAPI 返回格式不是对象")
                     return payload
@@ -340,10 +347,15 @@ class XIVAPIService:
         sheet: str,
         row_id: int,
         fields: str = SEARCH_FIELDS,
+        *,
+        expected_version: str = "",
     ) -> XIVAPIRow | None:
         """Fetch one detailed row; return no fabricated data on failure."""
 
-        key = self._cache_key("row", f"{sheet}:{row_id}:{fields}")
+        key = self._cache_key(
+            "row",
+            f"{sheet}:{row_id}:{fields}" + (f":{expected_version}" if expected_version else ""),
+        )
 
         async def fetch():
             try:
@@ -359,6 +371,8 @@ class XIVAPIService:
             except asyncio.TimeoutError as exc:
                 raise XIVAPIUnavailable("详情查询超时") from exc
             version = str(payload.get("version", ""))
+            if expected_version and version and expected_version != version:
+                raise XIVAPIError("详情版本不一致")
             if (
                 not isinstance(payload.get("fields"), dict)
                 or payload.get("row_id", row_id) != row_id

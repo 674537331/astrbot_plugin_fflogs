@@ -70,7 +70,9 @@ def savage():
                 label = f"{tier}{(floor - 1) % 4 + 1}"
                 names += [label, "阿卡狄亚零式登天斗技场" + label]
             if short == "M12":
-                yield Fight("M12S", 73, 105, group, (*names, "M12S本体", "M12SP2", "M12本体"))
+                yield Fight(
+                    "M12S", 73, 105, group, (*names, "M12S本体", "M12S-本体", "M12SP2", "M12本体")
+                )
                 yield Fight("M12S-门", 73, 104, group, ("M12S门", "M12SP1", "M12门"))
             else:
                 yield Fight(short + "S", zone, base + floor - first, group, tuple(names))
@@ -78,7 +80,9 @@ def savage():
 
 FIGHTS = [
     *savage(),
-    Fight("绝妖星乱舞", 76, 1085, ULTIMATE, ("DMU", "绝妖星", "妖星乱舞绝境战", "妖星乱舞")),
+    Fight(
+        "绝妖星乱舞", 76, 1085, ULTIMATE, ("DMU", "UMAD", "绝妖星", "妖星乱舞绝境战", "妖星乱舞")
+    ),
     Fight("绝伊甸", 65, 1079, ULTIMATE, ("FRU", "绝光暗", "光暗未来绝境战", "光暗未来")),
     *[
         Fight(name, z, e, ULTIMATE, aliases)

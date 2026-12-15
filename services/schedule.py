@@ -106,17 +106,17 @@ def real_time_for_et_clock(
 
 
 def parse_et_window(value: str) -> tuple[int, int] | None:
-    match = re.search(
-        r"(\d{1,2})(?::(\d{2}))?\s*(?:-|~|—|至|到)\s*"
+    match = re.fullmatch(
+        r"(?:[Ee][Tt]\s*)?(\d{1,2})(?::(\d{2}))?\s*(?:-|~|—|至|到)\s*"
         r"(\d{1,2})(?::(\d{2}))?",
-        value,
+        value.strip(),
     )
     if not match:
         return None
     start_hour, start_minute, end_hour, end_minute = match.groups()
     start = int(start_hour) * 60 + int(start_minute or 0)
     end = int(end_hour) * 60 + int(end_minute or 0)
-    if start >= 1440 or end >= 1440:
+    if start >= 1440 or end >= 1440 or int(start_minute or 0) >= 60 or int(end_minute or 0) >= 60:
         return None
     return start, end
 

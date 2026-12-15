@@ -57,7 +57,7 @@ class FFLogsAPIError(RuntimeError):
 
 @dataclass(frozen=True)
 class RankingResult:
-    percent: float
+    percent: float | None
     job: str
 
 
@@ -225,16 +225,26 @@ class FFLogsService:
                 ):
                     continue
                 name = fight.name
-                try:
-                    percent = float(ranking["rankPercent"])
-                except (TypeError, ValueError, KeyError):
+                kills = ranking.get("totalKills")
+                if kills == 0:
                     continue
-                if not 0 <= percent <= 100 or ranking.get("totalKills") == 0:
-                    continue
+                if ranking.get("rankPercent") is None:
+                    if type(kills) is not int or kills < 1:
+                        continue
+                    percent = None
+                else:
+                    try:
+                        percent = float(ranking["rankPercent"])
+                    except (TypeError, ValueError):
+                        continue
+                    if not 0 <= percent <= 100:
+                        continue
                 spec_name = str(ranking.get("spec") or "")
                 result = RankingResult(percent, JOB_MAP.get(spec_name, spec_name))
                 current = results.get(name)
-                if current is None or result.percent > current.percent:
+                if current is None or (
+                    percent is not None and (current.percent is None or percent > current.percent)
+                ):
                     results[name] = result
         return results
 
@@ -247,10 +257,12 @@ class FFLogsService:
         for name in display_order:
             result = results.get(name)
             if result is not None:
+                score = "已通关，暂无分位" if result.percent is None else f"{result.percent:>4.1f}"
                 lines.append(
-                    f"  {name.ljust(8)}: {result.percent:>4.1f}"
-                    + (f" ({result.job})" if result.job else ""),
+                    f"  {name.ljust(8)}: {score}" + (f" ({result.job})" if result.job else ""),
                 )
+        if not lines and len(display_order) == 1:
+            return [f"  {display_order[0]} · 暂无记录"]
         return lines or ["  暂无记录"]
 
     @classmethod

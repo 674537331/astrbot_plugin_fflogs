@@ -71,7 +71,7 @@ def test_config_schema_and_metadata_version():
 
     assert not {"proxy_url", "news_count", "show_low_impact_maintenance"} & schema.keys()
     assert not {"status", "news", "maint"} & schema["feature_switches"]["items"].keys()
-    assert "version: 2.2.1" in metadata
+    assert "version: 2.3.0" in metadata
     assert 'astrbot_version: ">=4.17,<5"' in metadata
     assert schema["client_secret"]["secret"] is True
     assert schema["feature_switches"]["items"]["wiki"]["default"] is True

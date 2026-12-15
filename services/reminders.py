@@ -102,12 +102,15 @@ def target_issue(target: dict, ocean: OceanService) -> str:
 
 
 def fish_start(
-    zone: str, start: datetime, end: datetime, weather: str, prior: str
+    zone: str, start: datetime, end: datetime, weather: str, prior: str, after: datetime
 ) -> datetime | None:
     point = start
     step = 8 * 3600 / ET_SPEED
+    matched = False
     while point < end:
-        if weather_matches(zone, point, weather, prior):
+        previous = matched
+        matched = weather_matches(zone, point, weather, prior)
+        if matched and not previous and point > after:
             return point
         point = datetime.fromtimestamp((int(point.timestamp() // step) + 1) * step, tz=start.tzinfo)
     return None
@@ -227,9 +230,14 @@ def build_reminder_events(
                 if target_type == "fish":
                     weather = str(target["weather"]).strip()
                     start = fish_start(
-                        zone, start, end, weather, str(target.get("previous_weather", "")).strip()
+                        zone,
+                        start,
+                        end,
+                        weather,
+                        str(target.get("previous_weather", "")).strip(),
+                        earliest,
                     )
-                    if not start or start <= earliest:
+                    if not start:
                         continue
                     condition = f" · {weather}"
                 suffix = "采集" if target_type == "gather" else "天气鱼"

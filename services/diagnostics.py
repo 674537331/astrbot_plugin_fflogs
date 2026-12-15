@@ -6,6 +6,8 @@ import asyncio
 import time
 from pathlib import Path
 
+import httpx
+
 from .config import feature_enabled, reminder_types
 from .fashion import FASHION_REPORT_URL
 from .ffxiv import NEWS_CATEGORY_CODES, NEWS_LIST_URL, UNIVERSALIS_API_URL
@@ -36,7 +38,7 @@ class Diagnostics:
         self._results = []
 
     async def probe(self, url, params, expected):
-        async with create_http_client(self.config, timeout=5.0) as client:
+        async with create_http_client(self.config, timeout=10.0) as client:
             response = await client.get(url, params=params)
             response.raise_for_status()
             data = response.json()
@@ -94,11 +96,16 @@ class Diagnostics:
             if enabled("logs"):
                 checks["FFLogs"] = self.logs()
             results = await asyncio.gather(
-                *(asyncio.wait_for(c, 7.0) for c in checks.values()), return_exceptions=True
+                *(asyncio.wait_for(c, 12.0) for c in checks.values()), return_exceptions=True
             )
-            self._results = [
-                f"{label} · " + (value if isinstance(value, str) else "超时或请求失败")
-                for label, value in zip(checks, results, strict=True)
-            ]
+            self._results = []
+            for label, value in zip(checks, results, strict=True):
+                if isinstance(value, (asyncio.TimeoutError, httpx.TimeoutException)):
+                    value = "请求超时"
+                elif isinstance(value, httpx.HTTPStatusError):
+                    value = f"HTTP {value.response.status_code}"
+                elif not isinstance(value, str):
+                    value = "请求失败"
+                self._results.append(f"{label} · {value}")
             self._until = time.monotonic() + 60
             return self._results

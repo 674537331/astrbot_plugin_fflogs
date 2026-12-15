@@ -769,6 +769,11 @@ class FF14LogsPlugin(Star):
         if not due:
             await self.put_kv_data("reminder_last_checked_at", now.isoformat())
             return
+        if last_checked is None:
+            # A failed or cancelled first tick needs a retry boundary too.
+            await self.put_kv_data(
+                "reminder_last_checked_at", (now - timedelta(minutes=1)).isoformat()
+            )
         sent = await self.get_kv_data("sent_reminders", {})
         if not isinstance(sent, dict):
             sent = {}
@@ -821,7 +826,7 @@ class FF14LogsPlugin(Star):
                         delivery_failed = True
                 except Exception:
                     delivery_failed = True
-                    logger.warning("向 %s 推送 FF14 提醒失败", origin, exc_info=True)
+                    logger.warning("FF14 提醒发送或去重记录写入失败", exc_info=True)
         if not delivery_failed:
             await self.put_kv_data("reminder_last_checked_at", now.isoformat())
 

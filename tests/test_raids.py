@@ -139,3 +139,57 @@ def test_unavailable_directory_does_not_fall_back_to_all_duties():
     client._post = AsyncMock(side_effect=TimeoutError)
     assert "目录暂不可用" in asyncio.run(client.query("角色", "白银乡", "异闻"))
     client._post.assert_awaited_once()
+
+
+def test_kills_without_percentile_and_real_zero_are_distinct():
+    rows = [{"encounter": {"id": 1084}, "totalKills": 2, "rankPercent": None}]
+    data = {"z72": {"rankings": rows}}
+    selected = select_fights(FIGHTS, "极恩欧")
+    results = FFLogsService.extract_results(data, selected)
+    assert "已通关，暂无分位" in FFLogsService.format_results("角色", "白银乡", results, selected)
+    rows.append({"encounter": {"id": 1084}, "totalKills": 1, "rankPercent": 0})
+    assert FFLogsService.extract_results(data, selected)["极恩欧"].percent == 0
+
+
+def test_directory_query_uses_dynamic_zone_and_handles_partial_result():
+    client = FFLogsService({})
+    client._post = AsyncMock(
+        side_effect=[
+            {
+                "data": {
+                    "worldData": {
+                        "expansions": [
+                            {
+                                "zones": [
+                                    {"id": 62},
+                                    {
+                                        "id": 444,
+                                        "name": "Another Merchant's Tale",
+                                        "encounters": [{"id": 9300, "name": "测试首领"}],
+                                    },
+                                ]
+                            }
+                        ]
+                    }
+                }
+            },
+            {
+                "data": {
+                    "characterData": {
+                        "character": {
+                            "z444": {"rankings": [{"encounter": {"id": 9300}, "rankPercent": 95}]}
+                        }
+                    }
+                },
+                "errors": [{"message": "internal message"}],
+            },
+        ]
+    )
+    text = asyncio.run(client.query("角色", "白银乡", "异闻"))
+    assert (
+        "测试首领" in text
+        and "95.0" in text
+        and "不完整" in text
+        and "internal message" not in text
+    )
+    assert "zoneID: 444" in client._post.await_args.args[0]
