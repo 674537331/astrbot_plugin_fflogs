@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import re
+import shlex
 import shutil
 import time
 from collections.abc import Awaitable, Callable
@@ -156,14 +157,11 @@ class FF14LogsPlugin(Star):
             message_obj = getattr(event, "message_obj", None)
             sender = getattr(message_obj, "sender", None)
             sender_id = str(
-                getattr(sender, "user_id", "")
-                or getattr(sender, "id", "")
-                or "",
+                getattr(sender, "user_id", "") or getattr(sender, "id", "") or "",
             ).strip()
         if group_id:
             stable_key = (
-                f"wiki_candidates:v3:{platform}:group:{group_id}:"
-                f"user:{sender_id or 'unknown'}"
+                f"wiki_candidates:v3:{platform}:group:{group_id}:user:{sender_id or 'unknown'}"
             )
         else:
             stable_key = f"wiki_candidates:v3:{platform}:user:{sender_id or origin or 'unknown'}"
@@ -265,13 +263,13 @@ class FF14LogsPlugin(Star):
             api_version=result.api_version,
         )
 
-    async def _query_fflogs(self, character_name: str, server_name: str) -> str:
+    async def _query_fflogs(self, character_name: str, server_name: str, duty: str = "") -> str:
         error = self._feature_error("logs", "FFLogs")
         if error:
             return error
         return await self._run_query(
             "查询 FFLogs",
-            lambda: self.fflogs.query(character_name, server_name),
+            lambda: self.fflogs.query(character_name, server_name, duty),
             "❌ FFLogs 查询失败，请稍后重试或检查插件日志。",
         )
 
@@ -281,11 +279,11 @@ class FF14LogsPlugin(Star):
         event: AstrMessageEvent,
         character_name: str,
         server_name: str,
+        duty: str = "",
     ):
-        """查询 FF14 战绩。用法：/fflogs 角色名 服务器名"""
+        """查询 FF14 战绩。用法：/fflogs 角色名 服务器名 [副本]"""
 
-        yield event.plain_result(f"🔍 正在检索 {character_name}@{server_name} 的全版本档案...")
-        yield event.plain_result(await self._query_fflogs(character_name, server_name))
+        yield event.plain_result(await self._query_fflogs(character_name, server_name, duty))
 
     @filter.llm_tool(name="search_fflogs")
     async def tool_fflogs(
@@ -293,18 +291,18 @@ class FF14LogsPlugin(Star):
         event: AstrMessageEvent,
         character_name: str,
         server_name: str,
+        duty: str = "",
     ):
         """查询 FF14 玩家的 FFLogs 战绩。
 
         Args:
             character_name(string): 玩家角色名，例如“冰冷”
             server_name(string): 玩家所在服务器名，例如“白银乡”
+            duty(string): 可选的副本或分组，例如 M12S、绝伊甸、极恩欧、7.x。
         """
 
-        await event.send(event.plain_result(f"🔍 正在检索 {character_name}@{server_name} 的战绩..."))
-        result = await self._query_fflogs(character_name, server_name)
-        await event.send(event.plain_result(result))
-        return "查询已经完成，结果已直接发送给用户。"
+        del event
+        return await self._query_fflogs(character_name, server_name, duty)
 
     @filter.llm_tool(name="search_ff14_wiki")
     async def tool_ff14_wiki(
@@ -340,7 +338,7 @@ class FF14LogsPlugin(Star):
         return """🛡️ FF14 助手
 
 /ff14 help　显示帮助
-/ff14 logs <角色> <服务器>　查询 FFLogs（兼容 /fflogs）
+/ff14 logs <角色> <服务器> [副本]　如 M12S、绝伊甸、极恩欧、7.x（兼容 /fflogs）
 /ff14 price <物品>　查询国服最低单价前5个服务器（兼容 /ff14 <物品>）
 /ff14 wiki <关键词>　统一查询 FF14资料；回复 /ff14 wiki #编号 选择候选
 /ff14 patch [版本]　查询国服版本更新
@@ -367,14 +365,27 @@ class FF14LogsPlugin(Star):
         if command in {"help", "helps"}:
             yield event.plain_result(self.help_text())
         elif command == "logs":
-            pieces = argument.split()
+            try:
+                pieces = (
+                    shlex.split(argument) if argument.startswith(('"', "'")) else argument.split()
+                )
+            except ValueError:
+                pieces = []
             if len(pieces) < 2:
-                yield event.plain_result("用法：/ff14 logs <角色名> <服务器名>")
+                yield event.plain_result(
+                    "用法：/ff14 logs <角色名> <服务器名> [副本]，如 /ff14 logs 角色名 白银乡 M12S"
+                )
                 return
-            character_name = " ".join(pieces[:-1])
-            server_name = pieces[-1]
-            yield event.plain_result(f"🔍 正在检索 {character_name}@{server_name} 的全版本档案...")
-            yield event.plain_result(await self._query_fflogs(character_name, server_name))
+            # Preserve the legacy two-word Latin name followed by a CN world.
+            if (
+                len(pieces) >= 3
+                and all(part.isascii() for part in pieces[:2])
+                and not pieces[2].isascii()
+            ):
+                pieces = [" ".join(pieces[:2]), *pieces[2:]]
+            yield event.plain_result(
+                await self._query_fflogs(pieces[0], pieces[1], " ".join(pieces[2:]))
+            )
         elif command == "price":
             yield event.plain_result(await self._price_result(argument))
         elif command == "wiki":
@@ -505,6 +516,7 @@ class FF14LogsPlugin(Star):
         cc = self.pvp.current_cc(now)
         weekly = self.pvp.weekly_frontline(now)
         map_ids = list(dict.fromkeys(entry.map_id for entry in weekly))
+
         async def image_source(map_id: str) -> str:
             # The source is cached on disk first, then embedded as a data URL
             # because Chromium may reject file:// URLs in the HTML renderer.
