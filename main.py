@@ -7,7 +7,9 @@ import re
 import shlex
 import shutil
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,18 +22,20 @@ from astrbot.api.star import Context, Star
 from .services import FFLogsConfigurationError, FFLogsService, FFXIVService
 from .services.calendar import (
     CALENDAR_TEMPLATE,
+    DEFAULT_CALENDAR_SECTIONS,
     build_calendar_data,
     format_calendar_text,
 )
-from .services.config import feature_enabled, reminder_types
+from .services.config import feature_enabled, reminder_targets, reminder_types
+from .services.diagnostics import Diagnostics, cache_stats
 from .services.fashion import FashionService
 from .services.http import create_http_client
 from .services.ocean import OceanService
 from .services.pvp import PvpService
 from .services.quest import QuestGraphService
-from .services.reminders import build_reminder_events, due_events
+from .services.reminders import build_reminder_events, due_events, target_issue
 from .services.schedule import format_countdown, normalize_now
-from .services.storage import get_plugin_data_dir
+from .services.storage import cleanup_generated, get_plugin_data_dir
 from .services.wiki import WikiResult, WikiService
 from .services.xivapi import XIVAPIService
 
@@ -48,7 +52,7 @@ h1{margin:0 0 8px;color:#ffd479}.sub{color:#aebbd0;margin-bottom:18px}
 </style>
 <div class="card">
   <h1>⚔️ FF14 PvP 周历</h1>
-  <div class="sub">当前纷争前线：{{ current_frontline }} · 23:00换图倒计时：{{ frontline_countdown }} · 当前水晶冲突：{{ current_cc }}</div>
+  <div class="sub">当前纷争前线：{{ current_frontline }} · 换图倒计时：{{ frontline_countdown }} · 当前水晶冲突：{{ current_cc }}</div>
   <div class="maps">
   {% for entry in maps %}<div class="map">{% if entry.image_src %}<img src="{{ entry.image_src }}">{% else %}<div class="placeholder">地图图片暂不可用</div>{% endif %}<div>{{ entry.date }}　{{ entry.name }}</div></div>{% endfor %}
   </div>
@@ -77,7 +81,12 @@ class FF14LogsPlugin(Star):
         self._event_cache_at: datetime | None = None
         self._fashion_cache: Any = None
         self._fashion_cache_at: datetime | None = None
-        self._wiki_candidates_memory: dict[str, dict[str, Any]] = {}
+        self._candidates: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._event_lock = asyncio.Lock()
+        self._fashion_lock = asyncio.Lock()
+        self._subscription_lock = asyncio.Lock()
+        self._cleanup_at = 0.0
+        self._diagnostics = Diagnostics(config, self.fflogs)
 
     async def initialize(self) -> None:
         """Start the one-minute reminder loop after the plugin is activated."""
@@ -132,7 +141,7 @@ class FF14LogsPlugin(Star):
                 value = ""
         return str(value or "").strip()
 
-    def _wiki_candidate_keys(self, event: AstrMessageEvent) -> list[str]:
+    def _candidate_key(self, event: AstrMessageEvent, kind: str) -> str:
         """Build a candidate key scoped to the actual sender.
 
         A group-wide key lets one member overwrite another member's five
@@ -161,74 +170,58 @@ class FF14LogsPlugin(Star):
             ).strip()
         if group_id:
             stable_key = (
-                f"wiki_candidates:v3:{platform}:group:{group_id}:user:{sender_id or 'unknown'}"
+                f"{kind}_candidates:v3:{platform}:group:{group_id}:user:{sender_id or 'unknown'}"
             )
         else:
-            stable_key = f"wiki_candidates:v3:{platform}:user:{sender_id or origin or 'unknown'}"
-        return [stable_key]
+            stable_key = f"{kind}_candidates:v3:{platform}:user:{sender_id or origin or 'unknown'}"
+        return stable_key
 
-    async def _load_wiki_candidates(
-        self,
-        event: AstrMessageEvent,
-    ) -> tuple[dict[str, Any] | None, bool]:
+    def _prune_candidates(self):
         now = time.time()
-        expired_seen = False
-        for key in self._wiki_candidate_keys(event):
-            candidates = self._wiki_candidates_memory.get(key)
-            if candidates is None:
-                try:
-                    stored = await self.get_kv_data(key, {})
-                except Exception:
-                    logger.warning("读取 Wiki 候选失败：%s", key, exc_info=True)
-                    stored = {}
-                if isinstance(stored, dict):
-                    candidates = stored
-                    self._wiki_candidates_memory[key] = stored
-            if not isinstance(candidates, dict):
-                continue
-            try:
-                expires_at = float(candidates.get("expires_at", 0))
-            except (TypeError, ValueError):
-                expires_at = 0
-            raw_results = candidates.get("results")
-            if expires_at >= now and isinstance(raw_results, list) and raw_results:
-                return candidates, False
-            if expires_at < now:
-                expired_seen = True
-        return None, expired_seen
+        for key, payload in list(self._candidates.items()):
+            if payload["expires_at"] <= now:
+                del self._candidates[key]
+        while len(self._candidates) > 256:
+            self._candidates.popitem(last=False)
 
-    async def _save_wiki_candidates(
-        self,
-        event: AstrMessageEvent,
-        results: list[WikiResult],
-    ) -> None:
-        payload = {
-            "created_at": time.time(),
-            "expires_at": time.time() + 5 * 60,
-            "results": [result.to_dict() for result in results[:5]],
-            "owner": self._wiki_candidate_keys(event)[0],
-        }
-        for key in self._wiki_candidate_keys(event):
-            self._wiki_candidates_memory[key] = payload
+    async def _load_candidates(self, event, kind="wiki"):
+        key = self._candidate_key(event, kind)
+        data = self._candidates.get(key)
+        if data is None:
             try:
-                await self.put_kv_data(key, payload)
+                data = await self.get_kv_data(key, {})
             except Exception:
-                # The memory copy still makes the same-process interaction
-                # work when the KV backend is temporarily unavailable.
-                logger.warning("保存 Wiki 候选失败：%s", key, exc_info=True)
+                logger.warning("读取候选失败", exc_info=True)
+                return None, False
+        if (
+            not isinstance(data, dict)
+            or data.get("owner", key) != key
+            or not data.get("results")
+            or not isinstance(data["results"], list)
+        ):
+            return None, False
+        expiry = data.get("expires_at")
+        if not isinstance(expiry, (int, float)) or not time.time() < expiry <= time.time() + 301:
+            self._candidates.pop(key, None)
+            return None, True
+        self._candidates[key] = data
+        self._prune_candidates()
+        return data, False
 
-    async def _invalidate_wiki_candidates(self, event: AstrMessageEvent) -> None:
-        payload = {
-            "created_at": time.time(),
-            "expires_at": time.time(),
-            "results": [],
-        }
-        for key in self._wiki_candidate_keys(event):
-            self._wiki_candidates_memory[key] = payload
-            try:
+    async def _save_candidates(self, event, rows, kind="wiki"):
+        key = self._candidate_key(event, kind)
+        now = time.time()
+        payload = {"created_at": now, "expires_at": now + 300, "results": rows[:5], "owner": key}
+        self._candidates[key] = payload
+        self._candidates.move_to_end(key)
+        self._prune_candidates()
+        try:
+            if not rows and hasattr(self, "delete_kv_data"):
+                await self.delete_kv_data(key)
+            else:
                 await self.put_kv_data(key, payload)
-            except Exception:
-                logger.warning("清理 Wiki 候选失败：%s", key, exc_info=True)
+        except Exception:
+            logger.warning("保存候选失败", exc_info=True)
 
     async def _wiki_quest_fallback(
         self,
@@ -237,31 +230,16 @@ class FF14LogsPlugin(Star):
     ) -> WikiResult:
         """Add the dual main-scenario progress when a result is a quest."""
 
-        if result.page_type not in {"任务", "候选"}:
+        if result.sheet not in ("", "Quest") or result.page_type not in {"任务", "候选"}:
             return result
         try:
-            progress = await self.quest_graph.progress_for(query)
+            progress = await self.quest_graph.progress_for(query, result.row_id)
         except Exception:
             logger.warning("资料主线任务进度查询失败", exc_info=True)
             return result
         if not progress:
             return result
-        return WikiResult(
-            title=result.title,
-            page_type="任务",
-            summary=(
-                "XIVAPI v2 已返回任务条目；以下主线进度来自运行时任务图，"
-                "百分比不表示角色实际完成度。"
-            ),
-            quest_progress=progress,
-            time_windows=result.time_windows,
-            details=result.details,
-            source_url=result.source_url,
-            cached_at=result.cached_at,
-            sheet=result.sheet,
-            row_id=result.row_id,
-            api_version=result.api_version,
-        )
+        return replace(result, page_type="任务", quest_progress=progress)
 
     async def _query_fflogs(self, character_name: str, server_name: str, duty: str = "") -> str:
         error = self._feature_error("logs", "FFLogs")
@@ -339,31 +317,34 @@ class FF14LogsPlugin(Star):
 
 /ff14 help　显示帮助
 /ff14 logs <角色> <服务器> [副本]　如 M12S、绝伊甸、极恩欧、7.x（兼容 /fflogs）
-/ff14 price <物品>　查询国服最低单价前5个服务器（兼容 /ff14 <物品>）
-/ff14 wiki <关键词>　统一查询 FF14资料；回复 /ff14 wiki #编号 选择候选
+/ff14 price <物品>　国服最低单价前5服，模糊查询后用 /ff14 price #2 选择
+/ff14 diag　运行诊断（仅 AstrBot 管理员）
+/ff14 wiki <关键词>　资料和兑换材料，回复 /ff14 wiki #编号 选择候选
 /ff14 patch [版本]　查询国服版本更新
 /ff14 ocean [路线/成就鱼]　查询未来3班海钓航班
 /ff14 fashion　查询本周时尚评鉴和80分方案
 /ff14 pvp　查询PvP轮换和本周地图
 /ff14 events　查询当前及未来30天限时活动
 /ff14 calendar　生成综合日历图
-/ff14 subscribe　订阅后台提醒（群聊仅管理员）
+/ff14 subscribe　订阅后台提醒（群聊仅 AstrBot 管理员）
 /ff14 unsubscribe　解除当前会话订阅"""
 
     @filter.command("ff14")
     async def cmd_ff14(self, event: AstrMessageEvent):
-        """FF14 助手统一入口。用法：/ff14 help|logs|price|wiki|patch|ocean|fashion|pvp|events|calendar|subscribe|unsubscribe"""
+        """FF14 助手统一入口。用法：/ff14 help|diag|logs|price|wiki|patch|ocean|fashion|pvp|events|calendar|subscribe|unsubscribe"""
 
         rest = self._command_rest(event, "ff14")
         if not rest:
             yield event.plain_result(self.help_text())
             return
-        command, _, argument = rest.partition(" ")
-        command = command.casefold()
-        argument = argument.strip()
+        parts = rest.split(maxsplit=1)
+        command = parts[0].casefold()
+        argument = parts[1].strip() if len(parts) > 1 else ""
 
         if command in {"help", "helps"}:
             yield event.plain_result(self.help_text())
+        elif command == "diag":
+            yield event.plain_result(await self._diagnose(event))
         elif command == "logs":
             try:
                 pieces = (
@@ -387,7 +368,7 @@ class FF14LogsPlugin(Star):
                 await self._query_fflogs(pieces[0], pieces[1], " ".join(pieces[2:]))
             )
         elif command == "price":
-            yield event.plain_result(await self._price_result(argument))
+            yield event.plain_result(await self._price_result(argument, event))
         elif command == "wiki":
             yield event.plain_result(await self._wiki_result(event, argument))
         elif command == "patch":
@@ -421,20 +402,49 @@ class FF14LogsPlugin(Star):
             if re.fullmatch(r"[a-z][a-z0-9_-]*", command):
                 yield event.plain_result(f"❌ 未知子命令“{command}”。\n\n{self.help_text()}")
             else:
-                yield event.plain_result(await self._price_result(rest))
+                yield event.plain_result(await self._price_result(rest, event))
 
-    async def _price_result(self, item_name: str) -> str:
+    async def _price_result(self, item_name: str, event: AstrMessageEvent) -> str:
         error = self._feature_error("price", "物价")
         if error:
             return error
         item_name = item_name.strip()
         if not item_name:
             return "用法：/ff14 price <物品名>"
-        return await self._run_query(
-            "查询物价",
-            lambda: self.ffxiv.query_prices(item_name),
-            "❌ 物价查询失败，请稍后重试或检查插件日志。",
-        )
+
+        async def resolve():
+            if item_name.startswith("#"):
+                try:
+                    index = int(item_name[1:])
+                except ValueError:
+                    return "❌ 编号必须是数字，例如 /ff14 price #2。"
+                data, expired = await self._load_candidates(event, "price")
+                if not data:
+                    return (
+                        "❌ 物价候选已过期，请重新搜索。"
+                        if expired
+                        else "❌ 请先使用 /ff14 price 物品名 搜索。"
+                    )
+                if not 1 <= index <= len(data["results"]):
+                    return "❌ 候选编号不存在，请使用列表中的编号。"
+                row = data["results"][index - 1]
+                if (
+                    not isinstance(row, dict)
+                    or type(row.get("id")) is not int
+                    or not isinstance(row.get("name"), str)
+                ):
+                    return "❌ 物价候选无效，请重新搜索。"
+                return await self.ffxiv.prices_for_id(row["id"], row["name"])
+            items = await self.ffxiv.find_items(item_name)
+            choices = [{"id": i, "name": n} for i, n in items] if len(items) > 1 else []
+            await self._save_candidates(event, choices, "price")
+            if not items:
+                return f"❌ 未找到物品：{item_name}，请检查名称。"
+            if choices:
+                return self.ffxiv.format_prices_choice(items)
+            return await self.ffxiv.prices_for_id(*items[0])
+
+        return await self._run_query("查询物价", resolve, "❌ 物价查询失败，请稍后重试。")
 
     async def _wiki_result(self, event: AstrMessageEvent, query: str) -> str:
         error = self._feature_error("wiki", "FF14资料")
@@ -448,7 +458,7 @@ class FF14LogsPlugin(Star):
                 index = int(query[1:])
             except ValueError:
                 return "❌ 候选编号必须是数字，例如 /ff14 wiki #1。"
-            candidates, expired = await self._load_wiki_candidates(event)
+            candidates, expired = await self._load_candidates(event)
             if candidates is None and expired:
                 return "❌ 上一次 FF14资料候选已过期，请重新搜索。"
             if candidates is None:
@@ -459,27 +469,20 @@ class FF14LogsPlugin(Star):
             raw = raw_results[index - 1]
             if not isinstance(raw, dict):
                 return "❌ 候选词条数据无效，请重新搜索。"
-            selected = WikiResult.from_dict(raw)
+            selected = await self.wiki.detail(WikiResult.from_dict(raw))
             selected = await self._wiki_quest_fallback(selected, selected.title)
             return self.wiki.format_results(selected.title, [selected])
 
         results = await self.wiki.search_ff14_wiki(query, 5)
         if not results and self.wiki.last_error:
             return self.wiki.format_unavailable(query, self.wiki.last_error)
-        exact = next(
-            (result for result in results if result.title.casefold() == query.casefold()),
-            None,
-        )
-        if len(results) == 1 or exact:
-            selected = exact or results[0]
-            selected = await self._wiki_quest_fallback(selected, query)
-            if selected.page_type == "任务" and not selected.quest_progress:
-                progress = await self.quest_graph.progress_for(selected.title)
-                if progress:
-                    selected = WikiResult(**{**selected.__dict__, "quest_progress": progress})
-            await self._invalidate_wiki_candidates(event)
+        exact = [r for r in results if r.title.casefold() == query.casefold()]
+        if len(results) == 1 or len(exact) == 1:
+            selected = (exact or results)[0]
+            selected = await self._wiki_quest_fallback(selected, selected.title)
+            await self._save_candidates(event, [])
             return self.wiki.format_results(query, [selected])
-        await self._save_wiki_candidates(event, results)
+        await self._save_candidates(event, [r.to_dict() for r in results])
         return self.wiki.format_results(query, results[:5])
 
     async def _patch_result(self, version: str) -> str:
@@ -502,7 +505,7 @@ class FF14LogsPlugin(Star):
         error = self._feature_error("fashion", "时尚评鉴")
         if error:
             return error, ""
-        report = await self.fashion.query()
+        report = await self._cached_fashion()
         image = report.image_url if report.confirmed and report.image_url.startswith("http") else ""
         return self.fashion.format_report(report), image
 
@@ -526,7 +529,7 @@ class FF14LogsPlugin(Star):
         image_source_by_map = dict(zip(map_ids, image_sources, strict=True))
         maps = [
             {
-                "date": entry.start_at.strftime("%m-%d"),
+                "date": f"{entry.start_at:%m-%d %H:%M}–{entry.end_at:%m-%d %H:%M}",
                 "name": entry.name,
                 "image_src": image_source_by_map.get(entry.map_id, ""),
             }
@@ -556,9 +559,13 @@ class FF14LogsPlugin(Star):
         error = self._feature_error("events", "活动")
         if error:
             return error
+
+        async def render():
+            return self.ffxiv.format_events(await self._cached_events())
+
         return await self._run_query(
             "查询限时活动",
-            self.ffxiv.query_events,
+            render,
             "❌ 获取限时活动失败，请稍后重试。",
         )
 
@@ -567,7 +574,8 @@ class FF14LogsPlugin(Star):
         if error:
             return error, ""
         events = []
-        if feature_enabled(self.config, "events"):
+        sections = self.config.get("calendar_sections", DEFAULT_CALENDAR_SECTIONS)
+        if feature_enabled(self.config, "events") and sections and "events" in sections:
             try:
                 events = [
                     {
@@ -575,7 +583,7 @@ class FF14LogsPlugin(Star):
                         "date_text": event.date_text,
                         "url": event.url,
                     }
-                    for event in await self.ffxiv.get_event_items()
+                    for event in await self._cached_events()
                 ]
             except Exception:
                 logger.warning("日历读取活动失败", exc_info=True)
@@ -629,97 +637,155 @@ class FF14LogsPlugin(Star):
         value = await self.get_kv_data("subscriptions", [])
         return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
+    def _target_status(self):
+        enabled = reminder_types(self.config)
+        issues = []
+        valid = 0
+        for i, target in enumerate(reminder_targets(self.config), 1):
+            if (
+                target.get("type") or target.get("__template_key")
+            ) not in enabled or not target.get("enabled", True):
+                continue
+            issue = target_issue(target, self.ocean)
+            if issue:
+                issues.append(f"#{i} {issue}")
+            else:
+                valid += 1
+        return valid, issues
+
+    async def _diagnose(self, event: AstrMessageEvent) -> str:
+        if not event.is_admin():
+            return "❌ 运行诊断仅允许 AstrBot 管理员操作。"
+        stats, sources, subs = await asyncio.gather(
+            asyncio.to_thread(cache_stats, self.data_dir),
+            self._diagnostics.sources(),
+            self._subscriptions(),
+            return_exceptions=True,
+        )
+        active = self._scheduler_task and not self._scheduler_task.done()
+        valid, issues = self._target_status()
+        lines = [
+            "🩺 FF14 助手 v2.3.0 运行诊断",
+            f"调度器 · {'运行中' if active else '未运行'}",
+            f"提醒类型 {len(reminder_types(self.config))} 种 · 有效目标 {valid} · 跳过 {len(issues)}",
+        ]
+        if issues:
+            lines.append("跳过原因 · " + "、".join(issues[:10]))
+        if isinstance(subs, list):
+            subscribed = any(item.get("origin") == event.unified_msg_origin for item in subs)
+            lines.append(f"订阅会话 {len(subs)} · 当前会话{'已订阅' if subscribed else '未订阅'}")
+        else:
+            lines.append("订阅存储读取失败")
+        lines.append(stats if isinstance(stats, str) else "插件数据目录读取失败")
+        lines.extend(sources if isinstance(sources, list) else ["数据源检测失败"])
+        return "\n".join(lines)
+
     async def _subscribe(self, event: AstrMessageEvent) -> str:
-        if not reminder_types(self.config):
-            return "⚙️ 请先在插件后台选择至少一种 reminder_types，再执行订阅。"
         group_id = event.get_group_id()
         if group_id and not event.is_admin():
-            return "❌ 群聊订阅和退订仅允许群管理员操作。"
+            return "❌ 群聊订阅和退订仅允许 AstrBot 管理员操作。"
+        enabled = reminder_types(self.config)
+        if not enabled:
+            return "⚙️ 请先在插件后台选择至少一种提醒类型。"
+        valid, issues = self._target_status()
+        note = "。已跳过无效目标（" + "、".join(issues[:8]) + "）" if issues else ""
+        if not valid and enabled <= {"ocean", "fish", "gather"}:
+            return "⚠️ 暂无有效提醒目标，请检查后台配置" + note
         origin = event.unified_msg_origin
-        subscriptions = await self._subscriptions()
-        if any(item.get("origin") == origin for item in subscriptions):
-            return "✅ 当前会话已经订阅，无需重复操作。"
-        subscriptions.append(
-            {
-                "origin": origin,
-                "group_id": group_id,
-                "subscribed_at": datetime.now().isoformat(timespec="seconds"),
-            },
-        )
-        await self.put_kv_data("subscriptions", subscriptions)
-        return "✅ 已订阅 FF14 助手提醒；提醒内容由插件后台配置决定。"
+        async with self._subscription_lock:
+            subscriptions = await self._subscriptions()
+            if any(item.get("origin") == origin for item in subscriptions):
+                return "✅ 当前会话已经订阅，无需重复操作" + note
+            subscriptions.append(
+                {
+                    "origin": origin,
+                    "group_id": group_id,
+                    "subscribed_at": normalize_now().isoformat(),
+                }
+            )
+            await self.put_kv_data("subscriptions", subscriptions)
+        return "✅ 已订阅 FF14 助手提醒，提醒内容由插件后台配置决定" + note
 
     async def _unsubscribe(self, event: AstrMessageEvent) -> str:
-        group_id = event.get_group_id()
-        if group_id and not event.is_admin():
-            return "❌ 群聊订阅和退订仅允许群管理员操作。"
-        origin = event.unified_msg_origin
-        subscriptions = await self._subscriptions()
-        remaining = [item for item in subscriptions if item.get("origin") != origin]
-        if len(remaining) == len(subscriptions):
-            return "ℹ️ 当前会话没有订阅。"
-        await self.put_kv_data("subscriptions", remaining)
+        if event.get_group_id() and not event.is_admin():
+            return "❌ 群聊订阅和退订仅允许 AstrBot 管理员操作。"
+        async with self._subscription_lock:
+            subscriptions = await self._subscriptions()
+            remaining = [s for s in subscriptions if s.get("origin") != event.unified_msg_origin]
+            if len(remaining) == len(subscriptions):
+                return "ℹ️ 当前会话没有订阅。"
+            await self.put_kv_data("subscriptions", remaining)
         return "✅ 已解除当前会话的 FF14 助手提醒。"
 
-    async def _cached_events(self) -> list[Any]:
-        now = datetime.now()
-        if self._event_cache_at and now - self._event_cache_at < timedelta(minutes=10):
-            return self._event_cache
-        try:
+    async def _cached_events(self):
+        async with self._event_lock:
+            now = normalize_now()
+            if self._event_cache_at and now - self._event_cache_at < timedelta(minutes=10):
+                return [e for e in self._event_cache if not e.end_at or e.end_at >= now]
             self._event_cache = await self.ffxiv.get_event_items()
             self._event_cache_at = now
-        except Exception:
-            logger.warning("调度器读取活动失败", exc_info=True)
-        return self._event_cache
+            return self._event_cache
 
-    async def _cached_fashion(self) -> Any:
-        now = datetime.now()
-        if self._fashion_cache_at and now - self._fashion_cache_at < timedelta(minutes=10):
-            return self._fashion_cache
-        try:
+    async def _cached_fashion(self):
+        async with self._fashion_lock:
+            now = normalize_now()
+            if (
+                self._fashion_cache_at
+                and now - self._fashion_cache_at < timedelta(minutes=10)
+                and self._fashion_cache.week == FashionService.current_week(now)
+            ):
+                return self._fashion_cache
             self._fashion_cache = await self.fashion.query()
             self._fashion_cache_at = now
-        except Exception:
-            logger.warning("调度器读取时尚评鉴失败", exc_info=True)
-        return self._fashion_cache
+            return self._fashion_cache
 
     async def _dispatch_reminders(self) -> None:
         enabled = reminder_types(self.config)
         if not enabled:
             return
+        subscriptions = await self._subscriptions()
+        if not subscriptions:
+            return
         now = normalize_now()
-        events = await self._cached_events() if {"event_start", "event_end"} & enabled else []
-        fashion = await self._cached_fashion() if "fashion" in enabled else None
-        reminder_events = build_reminder_events(
-            self.config,
-            self.pvp,
-            self.ocean,
-            events,
-            fashion,
-            now,
-        )
-        raw_last_checked = await self.get_kv_data("reminder_last_checked_at", "")
-        last_checked = None
-        if isinstance(raw_last_checked, str) and raw_last_checked:
+        events = []
+        if {"event_start", "event_end"} & enabled:
             try:
-                last_checked = datetime.fromisoformat(raw_last_checked)
-            except ValueError:
-                last_checked = None
+                events = await self._cached_events()
+            except Exception:
+                logger.warning("活动提醒读取失败", exc_info=True)
+                events = self._event_cache
+        fashion = await self._cached_fashion() if "fashion" in enabled else None
+        raw = await self.get_kv_data("reminder_last_checked_at", "")
+        try:
+            last_checked = normalize_now(datetime.fromisoformat(raw)) if raw else None
+        except (TypeError, ValueError):
+            last_checked = None
+        if last_checked and last_checked > now:
+            last_checked = None
+        reminder_events = build_reminder_events(
+            self.config, self.pvp, self.ocean, events, fashion, now, last_checked
+        )
         due = due_events(reminder_events, now, last_checked)
         if not due:
             await self.put_kv_data("reminder_last_checked_at", now.isoformat())
             return
-        subscriptions = await self._subscriptions()
         sent = await self.get_kv_data("sent_reminders", {})
         if not isinstance(sent, dict):
             sent = {}
-        changed = False
         delivery_failed = False
         for subscription in subscriptions:
             origin = subscription.get("origin")
             if not isinstance(origin, str) or not origin:
                 continue
+            try:
+                since = datetime.fromisoformat(subscription.get("subscribed_at", ""))
+                if since.tzinfo is None:
+                    since = None
+            except (TypeError, ValueError):
+                since = None
             for reminder in due:
+                if since and reminder.trigger_at < since:
+                    continue
                 sent_key = f"{origin}|{reminder.event_id}"
                 if sent_key in sent:
                     continue
@@ -748,21 +814,24 @@ class FF14LogsPlugin(Star):
                     result = await self.context.send_message(origin, chain)
                     if result is not False:
                         sent[sent_key] = datetime.now().isoformat(timespec="seconds")
-                        changed = True
+                        if len(sent) > 2000:
+                            sent = dict(list(sent.items())[-2000:])
+                        await self.put_kv_data("sent_reminders", sent.copy())
                     else:
                         delivery_failed = True
                 except Exception:
                     delivery_failed = True
                     logger.warning("向 %s 推送 FF14 提醒失败", origin, exc_info=True)
-        if changed:
-            sent = dict(list(sent.items())[-2000:])
-            await self.put_kv_data("sent_reminders", sent)
         if not delivery_failed:
             await self.put_kv_data("reminder_last_checked_at", now.isoformat())
 
     async def _scheduler_loop(self) -> None:
         while True:
             try:
+                self._prune_candidates()
+                if time.monotonic() >= self._cleanup_at:
+                    self._cleanup_at = time.monotonic() + 3600
+                    await asyncio.to_thread(cleanup_generated, self.data_dir, time.time())
                 await self._dispatch_reminders()
             except asyncio.CancelledError:
                 raise
