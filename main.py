@@ -33,7 +33,15 @@ from .services.http import create_http_client
 from .services.ocean import OceanService
 from .services.pvp import PvpService
 from .services.quest import QuestGraphService
-from .services.reminders import build_reminder_events, due_events, target_issue
+from .services.reminders import (
+    RETRY_WINDOW,
+    active_retries,
+    build_reminder_events,
+    due_events,
+    record_failure,
+    retry_ready,
+    target_issue,
+)
 from .services.schedule import format_countdown, normalize_now
 from .services.storage import cleanup_generated, get_plugin_data_dir
 from .services.wiki import WikiResult, WikiService
@@ -251,17 +259,26 @@ class FF14LogsPlugin(Star):
             "❌ FFLogs 查询失败，请稍后重试或检查插件日志。",
         )
 
-    @filter.command("fflogs")
-    async def cmd_fflogs(
-        self,
-        event: AstrMessageEvent,
-        character_name: str,
-        server_name: str,
-        duty: str = "",
-    ):
-        """查询 FF14 战绩。用法：/fflogs 角色名 服务器名 [副本]"""
+    async def _logs_result(self, argument: str) -> str:
+        try:
+            pieces = shlex.split(argument) if argument.startswith(('"', "'")) else argument.split()
+        except ValueError:
+            pieces = []
+        if len(pieces) < 2:
+            return "用法：/ff14 logs <角色名> <服务器名> [副本]，如 /ff14 logs 角色名 白银乡 M12S"
+        # Preserve the legacy two-word Latin name followed by a CN world.
+        if (
+            len(pieces) >= 3
+            and all(part.isascii() for part in pieces[:2])
+            and not pieces[2].isascii()
+        ):
+            pieces = [" ".join(pieces[:2]), *pieces[2:]]
+        return await self._query_fflogs(pieces[0], pieces[1], " ".join(pieces[2:]))
 
-        yield event.plain_result(await self._query_fflogs(character_name, server_name, duty))
+    @filter.command("fflogs")
+    async def cmd_fflogs(self, event: AstrMessageEvent):
+        """查询 FF14 战绩。用法：/fflogs 角色名 服务器名 [副本]"""
+        yield event.plain_result(await self._logs_result(self._command_rest(event, "fflogs")))
 
     @filter.llm_tool(name="search_fflogs")
     async def tool_fflogs(
@@ -346,27 +363,7 @@ class FF14LogsPlugin(Star):
         elif command == "diag":
             yield event.plain_result(await self._diagnose(event))
         elif command == "logs":
-            try:
-                pieces = (
-                    shlex.split(argument) if argument.startswith(('"', "'")) else argument.split()
-                )
-            except ValueError:
-                pieces = []
-            if len(pieces) < 2:
-                yield event.plain_result(
-                    "用法：/ff14 logs <角色名> <服务器名> [副本]，如 /ff14 logs 角色名 白银乡 M12S"
-                )
-                return
-            # Preserve the legacy two-word Latin name followed by a CN world.
-            if (
-                len(pieces) >= 3
-                and all(part.isascii() for part in pieces[:2])
-                and not pieces[2].isascii()
-            ):
-                pieces = [" ".join(pieces[:2]), *pieces[2:]]
-            yield event.plain_result(
-                await self._query_fflogs(pieces[0], pieces[1], " ".join(pieces[2:]))
-            )
+            yield event.plain_result(await self._logs_result(argument))
         elif command == "price":
             yield event.plain_result(await self._price_result(argument, event))
         elif command == "wiki":
@@ -765,8 +762,21 @@ class FF14LogsPlugin(Star):
         reminder_events = build_reminder_events(
             self.config, self.pvp, self.ocean, events, fashion, now, last_checked
         )
-        due = due_events(reminder_events, now, last_checked)
+        fresh = {r.event_id: r for r in due_events(reminder_events, now, last_checked)}
+        stored = await self.get_kv_data("reminder_retries", {})
+        retries = active_retries(stored, now)
+        due = dict(fresh)
+        if any(retry_ready(state, now) for state in retries.values()):
+            # Rebuild only currently valid events. A removed target or an ended
+            # gathering window must not be replayed from an old message body.
+            recent = build_reminder_events(
+                self.config, self.pvp, self.ocean, events, fashion, now, now - RETRY_WINDOW
+            )
+            for retry in due_events(recent, now, now - RETRY_WINDOW):
+                due.setdefault(retry.event_id, retry)
         if not due:
+            if retries != stored:
+                await self.put_kv_data("reminder_retries", retries)
             await self.put_kv_data("reminder_last_checked_at", now.isoformat())
             return
         if last_checked is None:
@@ -777,7 +787,6 @@ class FF14LogsPlugin(Star):
         sent = await self.get_kv_data("sent_reminders", {})
         if not isinstance(sent, dict):
             sent = {}
-        delivery_failed = False
         for subscription in subscriptions:
             origin = subscription.get("origin")
             if not isinstance(origin, str) or not origin:
@@ -788,11 +797,18 @@ class FF14LogsPlugin(Star):
                     since = None
             except (TypeError, ValueError):
                 since = None
-            for reminder in due:
+            for reminder in due.values():
                 if since and reminder.trigger_at < since:
                     continue
                 sent_key = f"{origin}|{reminder.event_id}"
                 if sent_key in sent:
+                    retries.pop(sent_key, None)
+                    continue
+                state = retries.get(sent_key)
+                if state is not None:
+                    if not retry_ready(state, now):
+                        continue
+                elif reminder.event_id not in fresh:
                     continue
                 chain = MessageChain().message(f"🔔 {reminder.title}\n{reminder.message}")
                 image_path = ""
@@ -817,18 +833,21 @@ class FF14LogsPlugin(Star):
                         logger.debug("提醒图片组件创建失败", exc_info=True)
                 try:
                     result = await self.context.send_message(origin, chain)
-                    if result is not False:
-                        sent[sent_key] = datetime.now().isoformat(timespec="seconds")
-                        if len(sent) > 2000:
-                            sent = dict(list(sent.items())[-2000:])
-                        await self.put_kv_data("sent_reminders", sent.copy())
-                    else:
-                        delivery_failed = True
                 except Exception:
-                    delivery_failed = True
-                    logger.warning("FF14 提醒发送或去重记录写入失败", exc_info=True)
-        if not delivery_failed:
-            await self.put_kv_data("reminder_last_checked_at", now.isoformat())
+                    logger.warning("FF14 提醒发送失败", exc_info=True)
+                    result = False
+                if result is False:
+                    record_failure(retries, sent_key, reminder, now)
+                    continue
+                retries.pop(sent_key, None)
+                sent[sent_key] = now.isoformat(timespec="seconds")
+                if len(sent) > 2000:
+                    sent = dict(list(sent.items())[-2000:])
+                await self.put_kv_data("sent_reminders", sent.copy())
+        # Persist pending failures before advancing the shared scan cursor.
+        if retries != stored:
+            await self.put_kv_data("reminder_retries", retries)
+        await self.put_kv_data("reminder_last_checked_at", now.isoformat())
 
     async def _scheduler_loop(self) -> None:
         while True:

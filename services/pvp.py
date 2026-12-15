@@ -270,6 +270,9 @@ class PvpService:
         week_start = datetime.combine(monday, datetime.min.time(), tzinfo=CHINA_TZ).replace(
             hour=23,
         )
+        # Before Monday's reset the active rotation still belongs to Sunday.
+        if current < week_start:
+            week_start = self.current_frontline(current).start_at
         entries = []
         point = week_start
         while point < week_start + timedelta(days=7) and len(entries) < 28:

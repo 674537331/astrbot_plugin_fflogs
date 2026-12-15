@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from services import ffxiv
-from services.exchange import exchange_lines
+from services.exchange import currency_name, exchange_lines
 from services.fashion import FashionService
 from services.ffxiv import FFXIVService
 from services.ocean import OCEAN_REFERENCE_DATE, OceanService
@@ -49,6 +49,18 @@ def test_full_pvp_cycles_and_reset():
         "redsands",
         "palaistra",
     ]
+
+
+@pytest.mark.parametrize("hour,minute", [(0, 0), (9, 0), (22, 59), (23, 0)])
+def test_monday_frontline_week_includes_active_rotation(hour, minute):
+    pvp = PvpService({})
+    now = datetime(2026, 12, 14, hour, minute, tzinfo=CHINA_TZ)
+    week = pvp.weekly_frontline(now)
+    assert len(week) == 7
+    assert week[0] == pvp.current_frontline(now)
+    assert week[0].start_at == datetime(2026, 12, 13 if hour < 23 else 14, 23, tzinfo=CHINA_TZ)
+    assert all(a.end_at == b.start_at for a, b in zip(week, week[1:]))
+    assert f"{week[0].start_at:%m-%d %H:%M}–{week[0].end_at:%m-%d %H:%M}" in pvp.format_status(now)
 
 
 def test_parallel_ocean_routes_and_bad_filter():
@@ -192,23 +204,80 @@ def test_exchange_costs_are_for_the_selected_reward():
     assert exchange_lines([shop], 49524) == []
 
 
+@pytest.mark.parametrize("optional", [None, [], [0]])
+def test_incomplete_optional_exchange_fields_do_not_hide_valid_costs(optional):
+    listing = {
+        "Item@as(raw)": [0, 5000],
+        "ReceiveCount": [0, 2],
+        "ItemCost": [None, {"row_id": 300, "fields": {"Name": "兑换券"}}],
+        "CurrencyCost": [0, 5],
+        "CollectabilityCost": optional,
+        "ReceiveHq": optional,
+    }
+    shop = {"row_id": 100, "fields": {"Name": "样例", "Item": [listing]}}
+    assert exchange_lines([None, {"fields": None}, shop], 5000) == ["样例 · 兑换券 ×5 → 2 件"]
+    listing.update(ReceiveHq=[False, True], CollectabilityCost=[0, 100])
+    assert exchange_lines([shop], 5000) == ["样例 · 兑换券（收藏价值≥100） ×5 → 2 件 HQ"]
+    listing["ItemCost"] = []
+    assert not exchange_lines([shop], 5000)
+
+
+@pytest.mark.parametrize(
+    "shop_id,kind,label,slot,expected",
+    [
+        (1770637, 4, "巧手工票", 2, "巧手紫票"),
+        (1770638, 4, "大地工票", 4, "大地紫票"),
+        (1770446, 2, "亚拉戈天文神典石（武器）", 2, "亚拉戈天文神典石"),
+        (1770699, 4, "亚拉戈诗学神典石（660品级·武器）", 1, "亚拉戈诗学神典石"),
+        (1770699, 4, "亚拉戈诗学神典石（660品级·武器）", True, ""),
+    ],
+)
+def test_special_shop_currency_slots(shop_id, kind, label, slot, expected):
+    shop = {"UseCurrencyType": kind, "Name": label}
+    assert currency_name(shop, shop_id, {"row_id": slot}) == expected
+
+
 def test_exact_price_priority_and_candidates(monkeypatch):
     service = FFXIVService({})
+    queries = []
 
     def get(request):
         assert request.url.params["sheets"] == "Item"
-        return httpx.Response(
-            200,
-            json={"results": [{"row_id": i, "fields": {"Name": f"药{i}"}} for i in range(1, 9)]},
-        )
+        query = request.url.params["query"]
+        queries.append(query)
+        if query == 'Name="药"':
+            rows = [{"row_id": 42, "fields": {"Name": "药"}}]
+        elif query == 'Name="药水"':
+            rows = []
+        else:
+            rows = [{"row_id": i, "fields": {"Name": f"药水{i}"}} for i in range(1, 21)]
+        return httpx.Response(200, json={"results": rows})
 
     monkeypatch.setattr(
         ffxiv,
         "create_http_client",
         lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(get)),
     )
-    assert asyncio.run(service.find_items("药8")) == [(8, "药8")]
-    assert len(asyncio.run(service.find_items("药"))) == 5
+    assert asyncio.run(service.find_items(" 药 ")) == [(42, "药")]
+    assert queries == ['Name="药"']
+    assert asyncio.run(service.find_items("药水")) == [(i, f"药水{i}") for i in range(1, 6)]
+    assert queries[1:] == ['Name="药水"', 'Name~"药水"']
+
+
+def test_universalis_missing_market_only_handles_404(monkeypatch):
+    def get(request):
+        return httpx.Response(404 if request.url.path.endswith("/42") else 503)
+
+    monkeypatch.setattr(
+        ffxiv,
+        "create_http_client",
+        lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(get)),
+    )
+    service = FFXIVService({})
+    answer = asyncio.run(service.prices_for_id(42, "水"))
+    assert "水" in answer and "不可交易" in answer and "市场记录" in answer
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(service.prices_for_id(43, "药"))
 
 
 def test_fresh_wiki_search_detail_and_shop_share_requests(tmp_path, monkeypatch):

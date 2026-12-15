@@ -95,10 +95,10 @@ def test_xivapi_cursor_search_is_bounded_and_uses_stale_cache(tmp_path):
             raise XIVAPIUnavailable("offline")
 
         service._search_page = unavailable_page
-        assert await service.search_rows("缓存测试")==initial_rows
+        assert await service.search_rows("缓存测试") == initial_rows
         assert service.last_error is None
-        later=service._now()+7*3600
-        service._now=lambda:later
+        later = service._now() + 7 * 3600
+        service._now = lambda: later
         cached_rows = await service.search_rows("缓存测试")
         assert [row.row_id for row in cached_rows] == [1]
         assert service.last_result_from_cache is True

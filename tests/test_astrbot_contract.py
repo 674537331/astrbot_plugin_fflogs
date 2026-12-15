@@ -79,6 +79,20 @@ def test_config_schema_and_metadata_version():
     assert schema["mainline_patch_terminals"]["type"] == "dict"
 
 
+def test_readme_command_table_has_complete_unique_rows():
+    rows = [
+        line.strip("|").split("|")
+        for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("| `/ff14 ")
+    ]
+    assert all(len(row) == 3 and all(cell.strip() for cell in row) for row in rows)
+    examples = {command.strip(): example.strip() for command, _, example in rows}
+    assert len(examples) == len(rows)
+    for name in ("diag", "subscribe", "unsubscribe"):
+        command = f"`/ff14 {name}`"
+        assert examples[command] == command
+
+
 def test_services_use_astrbot_logger():
     for path in (ROOT / "services").glob("*.py"):
         nodes = list(ast.walk(ast.parse(path.read_text(encoding="utf-8"))))

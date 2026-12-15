@@ -13,6 +13,12 @@ FIELDS = (
     "Name,UseCurrencyType,Item[].Item@as(raw),Item[].ReceiveCount,"
     "Item[].ItemCost[].Name,Item[].CurrencyCost,Item[].CollectabilityCost,Item[].ReceiveHq"
 )
+# SpecialShop uses type 4 for these scrip exchanges, despite the usual
+# type 16. The similarly encoded tomestone shops use their normal title.
+SCRIP_SHOPS = {
+    1770637,  # 巧手工票 · 卓越系列
+    1770638,  # 大地工票 · 卓越系列
+}
 SCRIPS = {
     1: "巧手红票",
     2: "巧手紫票",
@@ -26,15 +32,13 @@ SCRIPS = {
 
 def currency_name(shop: dict, shop_id: int, item: dict) -> str:
     item_id = item.get("row_id", item.get("value"))
-    if not isinstance(item_id, int) or item_id <= 0:
+    if type(item_id) is not int or item_id <= 0:
         return ""
     name = (item.get("fields") or {}).get("Name", "")
     if item_id >= 10:
         return name
     kind = shop.get("UseCurrencyType")
-    if shop_id == 1770638:
-        return "大地紫票"
-    if kind == 16 or shop_id in {1770637, 1770446, 1770699}:
+    if kind == 16 or shop_id in SCRIP_SHOPS:
         return SCRIPS.get(item_id, "")
     if kind in (2, 4):
         if item_id == 1:
@@ -46,15 +50,24 @@ def currency_name(shop: dict, shop_id: int, item: dict) -> str:
     return name if kind == 8 and item_id == 1 else ""
 
 
+def _optional_field(listing: dict, field: str, index: int):
+    values = listing.get(field)
+    if isinstance(values, list) and index < len(values):
+        return values[index]
+    return None
+
+
 def exchange_lines(rows: list[dict], item_id: int) -> list[str]:
     output = []
     for shop in rows:
-        fields = shop.get("fields") or {}
+        if not isinstance(shop, dict) or not isinstance(shop.get("fields"), dict):
+            continue
+        fields = shop["fields"]
         sid = shop.get("row_id")
         label = (fields.get("Name") or "").strip() or f"兑换商店 #{sid}"
         if "测试用" in label:
             continue
-        for listing in fields.get("Item", []):
+        for listing in fields.get("Item") or []:
             try:
                 received = listing.get("Item@as(raw)", [])
                 if item_id not in received:
@@ -71,12 +84,12 @@ def exchange_lines(rows: list[dict], item_id: int) -> list[str]:
                     if not name or int(amount) < 1:
                         costs = []
                         break
-                    limit = listing.get("CollectabilityCost", [0, 0, 0])[j]
+                    limit = _optional_field(listing, "CollectabilityCost", j)
                     attr = f"（收藏价值≥{limit}）" if limit else ""
                     costs.append(f"{name}{attr} ×{amount}")
                 if not costs:
                     continue
-                quality = " HQ" if listing.get("ReceiveHq", [False, False])[idx] else ""
+                quality = " HQ" if _optional_field(listing, "ReceiveHq", idx) else ""
             except (KeyError, TypeError, AttributeError, ValueError, IndexError):
                 continue
             line = f"{label} · {' + '.join(costs)} → {count} 件{quality}"
@@ -103,7 +116,7 @@ async def item_exchange(api: XIVAPIService, item_id: int, version: str) -> str:
         return [XIVAPIRow("SpecialShop", item_id, 1.0, {"lines": lines}, actual)], actual
 
     try:
-        rows = await api.cached_rows(f"exchange:v1:{version}:{item_id}", fetch, 1)
+        rows = await api.cached_rows(f"exchange:v2:{version}:{item_id}", fetch, 1)
         if not rows:
             return "兑换资料暂不可用"
         lines = rows[0].fields["lines"]

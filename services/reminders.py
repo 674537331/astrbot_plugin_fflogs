@@ -22,6 +22,10 @@ from .schedule import (
     weather_tables,
 )
 
+RETRY_DELAYS = (60, 180, 480)
+RETRY_WINDOW = timedelta(minutes=15)
+MAX_RETRY_ENTRIES = 2000
+
 DEFAULT_LEADS = {
     "daily_refresh": 30,
     "weekly_refresh": 30,
@@ -44,6 +48,47 @@ class ReminderEvent:
     target_at: datetime
     message: str
     image_url: str = ""
+
+
+def active_retries(stored: object, now: datetime) -> dict[str, dict]:
+    """Discard corrupt/old state. Fashion's trigger changes every tick, but its ID is weekly."""
+    if not isinstance(stored, dict):
+        return {}
+    retries = {}
+    for key, state in stored.items():
+        if not isinstance(key, str) or not isinstance(state, dict):
+            continue
+        if (
+            type(state.get("attempts")) is not int
+            or not 1 <= state["attempts"] <= len(RETRY_DELAYS) + 1
+        ):
+            continue
+        if any(type(state.get(field)) not in (float, int) for field in ("trigger", "after")):
+            continue
+        lifetime = timedelta(days=8) if "|fashion:" in key else RETRY_WINDOW
+        if now.timestamp() - lifetime.total_seconds() < state["trigger"] <= now.timestamp():
+            retries[key] = state
+    return retries
+
+
+def retry_ready(state: dict, now: datetime) -> bool:
+    return (
+        state["attempts"] <= len(RETRY_DELAYS)
+        and state["after"] <= now.timestamp() < state["trigger"] + RETRY_WINDOW.total_seconds()
+    )
+
+
+def record_failure(retries: dict, key: str, reminder: ReminderEvent, now: datetime) -> None:
+    prior = retries.get(key, {})
+    attempts = prior.get("attempts", 0) + 1
+    delay = RETRY_DELAYS[attempts - 1] if attempts <= len(RETRY_DELAYS) else 0
+    retries[key] = {
+        "attempts": attempts,
+        "trigger": prior.get("trigger", reminder.trigger_at.timestamp()),
+        "after": now.timestamp() + delay,
+    }
+    if len(retries) > MAX_RETRY_ENTRIES:
+        retries.pop(next(iter(retries)))
 
 
 def _lead(target: dict[str, Any], reminder_type: str) -> int:
@@ -203,7 +248,7 @@ def build_reminder_events(
         previous = (
             normalize_now(last_checked_at) if last_checked_at else current - timedelta(minutes=1)
         )
-        earliest = max(previous, current - timedelta(minutes=15)) + lead
+        earliest = max(previous, current - RETRY_WINDOW) + lead
         if target_type == "ocean":
             for voyage in ocean.future_voyages(name, earliest, 1):
                 if voyage.depart_at < current - timedelta(minutes=1):

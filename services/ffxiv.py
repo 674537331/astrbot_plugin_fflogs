@@ -46,30 +46,36 @@ class FFXIVService:
     def _xivapi_query_value(value: str) -> str:
         return value.replace("\\", "\\\\").replace('"', '\\"')
 
-    async def find_items(self, item_name: str) -> list[tuple[int, str]]:
-        params = {
-            "sheets": "Item",
-            "fields": "Name",
-            "language": "chs",
-            "limit": 20,
-            "query": f'Name~"{self._xivapi_query_value(item_name)}"',
-        }
-        async with create_http_client(self.config, timeout=12) as client:
-            response = await client.get(XIVAPI_SEARCH_URL, params=params)
-            response.raise_for_status()
-            rows = response.json().get("results", [])
+    @staticmethod
+    def _price_candidates(payload: Any) -> list[tuple[int, str]]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise FFXIVAPIError("invalid item search response")
         candidates = {}
-        for item in rows:
+        for item in payload["results"]:
             if not isinstance(item, dict) or not isinstance(item.get("fields"), dict):
                 continue
             row_id = item.get("row_id")
             name = item["fields"].get("Name")
             if type(row_id) is int and row_id > 0 and isinstance(name, str) and name.strip():
                 candidates[row_id] = name.strip()
-        exact = [
-            (i, name) for i, name in candidates.items() if name.casefold() == item_name.casefold()
-        ]
-        return (exact or list(candidates.items()))[:5]
+        return list(candidates.items())
+
+    async def find_items(self, item_name: str) -> list[tuple[int, str]]:
+        item_name = item_name.strip()
+        if not item_name:
+            return []
+        escaped = self._xivapi_query_value(item_name)
+        params = {"sheets": "Item", "fields": "Name", "language": "chs", "limit": 20}
+        async with create_http_client(self.config, timeout=12) as client:
+            for operator in ("=", "~"):
+                query = f'Name{operator}"{escaped}"'
+                response = await client.get(XIVAPI_SEARCH_URL, params={**params, "query": query})
+                response.raise_for_status()
+                candidates = self._price_candidates(response.json())
+                exact = [(i, n) for i, n in candidates if n.casefold() == item_name.casefold()]
+                if exact:
+                    return exact[:5]
+        return candidates[:5]
 
     @staticmethod
     def format_prices_choice(items):
@@ -134,6 +140,8 @@ class FFXIVService:
                     "listings.quantity,listings.hq",
                 },
             )
+            if response.status_code == 404:
+                return f"💵 【{real_name}】未找到市场记录，物品可能不可交易或尚未有人上传价格。"
             response.raise_for_status()
             payload = response.json()
             if not isinstance(payload, dict) or not isinstance(payload.get("listings"), list):

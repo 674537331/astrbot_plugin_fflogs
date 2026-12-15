@@ -153,13 +153,30 @@ def test_fflogs_routes_and_disabled_llm(plugin):
         assert await command(plugin, "logs First Last 白银乡") == "成绩"
         plugin.fflogs.query.assert_awaited_with("First Last", "白银乡", "")
         event = message("/fflogs 角色 白银乡")
-        assert [r async for r in plugin.cmd_fflogs(event, "角色", "白银乡")] == ["成绩"]
+        assert [r async for r in plugin.cmd_fflogs(event)] == ["成绩"]
         plugin.fflogs.query.reset_mock()
         plugin.config["feature_switches"] = {"logs": False}
         reply = await plugin.tool_fflogs(event, "角色", "白银乡")
         assert "已发送" not in reply and "成绩" not in reply
         event.send.assert_not_awaited()
         plugin.fflogs.query.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("name", ["角色", "First Last", '"First Last"'])
+def test_fflogs_both_commands_preserve_duty_with_spaces(plugin, name):
+    plugin.fflogs.query = AsyncMock(return_value="成绩")
+    duty = "阿卡狄亚零式登天斗技场 轻量级1"
+
+    async def run():
+        args = f"{name} 白银乡 {duty}"
+        assert await command(plugin, f"logs {args}") == "成绩"
+        event = message(f"/fflogs {args}")
+        assert [r async for r in plugin.cmd_fflogs(event)] == ["成绩"]
+        assert [c.args for c in plugin.fflogs.query.await_args_list] == [
+            (name.strip('"'), "白银乡", duty)
+        ] * 2
 
     asyncio.run(run())
 
@@ -211,14 +228,119 @@ def test_persist_success_before_next_group_and_retry_only_failed(plugin, monkeyp
     send.side_effect = [True, outcome, True]
 
     async def run():
+        nonlocal now
         if isinstance(outcome, asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await plugin._dispatch_reminders()
         else:
             await plugin._dispatch_reminders()
+            assert plugin.store["reminder_last_checked_at"] == now.isoformat()
+            await plugin._dispatch_reminders()
+            assert send.await_count == 2
         assert len(plugin.store["sent_reminders"]) == 1
+        now += timedelta(minutes=1)
         await plugin._dispatch_reminders()
         await plugin._dispatch_reminders()
         assert [c.args[0] for c in send.await_args_list] == ["a", "b", "b"]
+        assert not plugin.store.get("reminder_retries")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["event_start", "event_end", "pvp_weekly", "fashion"])
+def test_failed_reminder_backoff_is_bounded_per_origin(plugin, monkeypatch, kind):
+    start = now = plugin.host.normalize_now(datetime(2026, 12, 14, 9))
+    monkeypatch.setattr(plugin.host, "normalize_now", lambda value=None: value or now)
+    plugin.config["reminder_types"] = [kind]
+    plugin.store.update(
+        subscriptions=[{"origin": "bad"}, {"origin": "good"}],
+        reminder_last_checked_at=(start - timedelta(minutes=1)).isoformat(),
+    )
+    plugin.pvp.local_image_path = AsyncMock(return_value="")
+    plugin._cached_fashion = AsyncMock(
+        return_value=SimpleNamespace(confirmed=True, week="500", theme="本周", image_url="")
+    )
+    event_start = start if kind == "event_end" else start + timedelta(days=1)
+    event = SimpleNamespace(
+        title="活动",
+        url="/event",
+        date_confirmed=True,
+        start_at=event_start,
+        end_at=event_start + timedelta(days=1),
+    )
+    plugin._cached_events = AsyncMock(return_value=[event])
+    attempts = {"bad": [], "good": []}
+
+    def send(origin, chain):
+        if kind == "pvp_weekly":
+            assert plugin.pvp.current_frontline(start).name in chain.text
+        attempts[origin].append((now - start).total_seconds() // 60)
+        return origin == "good"
+
+    plugin.context.send_message.side_effect = send
+
+    async def run():
+        nonlocal now
+        for minute in range(45):
+            now = start + timedelta(minutes=minute)
+            await plugin._dispatch_reminders()
+            assert plugin.store["reminder_last_checked_at"] == now.isoformat()
+        assert attempts == {"bad": [0, 1, 4, 12], "good": [0]}
+        if kind != "fashion":
+            assert not plugin.store["reminder_retries"]
+
+    asyncio.run(run())
+
+
+def test_failed_reminder_expires_and_next_occurrence_still_sends(plugin, monkeypatch):
+    now = plugin.host.normalize_now(datetime(2026, 12, 15, 22, 30))
+    monkeypatch.setattr(plugin.host, "normalize_now", lambda value=None: value or now)
+    plugin.config["reminder_types"] = ["daily_refresh"]
+    plugin.store.update(subscriptions=[{"origin": "a"}], reminder_retries={"bad": None})
+    plugin.context.send_message.side_effect = [False, True]
+
+    async def run():
+        nonlocal now
+        await plugin._dispatch_reminders()
+        assert len(plugin.store["reminder_retries"]) == 1
+        now += timedelta(minutes=15)
+        await plugin._dispatch_reminders()
+        assert not plugin.store["reminder_retries"]
+        assert plugin.context.send_message.await_count == 1
+        now += timedelta(days=1, minutes=-15)
+        await plugin._dispatch_reminders()
+        assert plugin.context.send_message.await_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("keep_target", [True, False])
+def test_gather_retry_checks_current_targets_and_original_recipient(
+    plugin, monkeypatch, keep_target
+):
+    plugin.config.update(
+        reminder_types=["gather"],
+        reminder_targets=[{"type": "gather", "name": "矿石", "et_window": "02:00-04:00"}],
+    )
+    start = plugin.host.normalize_now(datetime(2026, 12, 15, 10))
+    (reminder,) = plugin.host.build_reminder_events(
+        plugin.config, plugin.pvp, plugin.ocean, now=start
+    )
+    now = reminder.trigger_at
+    monkeypatch.setattr(plugin.host, "normalize_now", lambda value=None: value or now)
+    plugin.store["subscriptions"] = [{"origin": "a"}]
+    send = plugin.context.send_message
+    send.side_effect = [False, True]
+
+    async def run():
+        nonlocal now
+        await plugin._dispatch_reminders()
+        assert send.await_count == 1
+        plugin.store["subscriptions"].append({"origin": "b"})
+        if not keep_target:
+            plugin.config["reminder_targets"].clear()
+        now += timedelta(minutes=1)
+        await plugin._dispatch_reminders()
+        assert [c.args[0] for c in send.await_args_list] == (["a", "a"] if keep_target else ["a"])
 
     asyncio.run(run())
