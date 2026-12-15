@@ -7,7 +7,6 @@ source does not contain a theme or an 80-point recommendation.
 
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -16,13 +15,12 @@ from typing import Any
 from urllib.parse import urljoin
 
 import httpx
+from astrbot.api import logger
 from bs4 import BeautifulSoup
 
 from .http import create_http_client
 from .schedule import CHINA_TZ
 from .storage import JsonStore, get_plugin_data_dir
-
-logger = logging.getLogger(__name__)
 
 FASHION_REPORT_URL = "https://fashionreportxiv.com/"
 

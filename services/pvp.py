@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import logging
 import math
 import re
 from dataclasses import dataclass
@@ -18,10 +17,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from astrbot.api import logger
+
 from .http import create_http_client
 from .schedule import CHINA_TZ, format_countdown, normalize_now
-
-logger = logging.getLogger(__name__)
 
 PVP_ROTATION_VERSION = "2026.01"
 FRONTLINE_REFERENCE_DATE = datetime(2025, 7, 16, 23, 0, tzinfo=CHINA_TZ)

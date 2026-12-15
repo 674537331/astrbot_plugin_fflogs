@@ -9,7 +9,6 @@ only when the public endpoint is temporarily unavailable.
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -18,11 +17,10 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from astrbot.api import logger
 
 from .http import create_http_client
 from .storage import JsonStore, get_plugin_data_dir
-
-logger = logging.getLogger(__name__)
 
 XIVAPI_BASE_URL = "https://xivapi-v2.xivcdn.com/api"
 XIVAPI_DOC_URL = "https://xivapi-v2.xivcdn.com/zh-cn/docs/welcome/"
@@ -295,6 +293,7 @@ class XIVAPIService:
             stale, cached_at, _fresh = self._read_cached_rows(cache_key, limit)
             self.last_error = self._error_text(exc, cached_at)
             if stale:
+                logger.debug("XIVAPI 查询失败，使用历史缓存")
                 self.last_result_from_cache = True
                 self.last_cached_at = cached_at
                 return stale

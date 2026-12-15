@@ -9,18 +9,16 @@ from __future__ import annotations
 
 import csv
 import io
-import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
+from astrbot.api import logger
 
 from .http import create_http_client
 from .storage import JsonStore, get_plugin_data_dir
 from .xivapi import SEARCH_FIELDS, XIVAPIService
-
-logger = logging.getLogger(__name__)
 
 QUEST_CSV_URL = "https://raw.githubusercontent.com/thewakingsands/ffxiv-datamining-cn/master/Quest.csv"
 QUEST_CACHE_MAX_AGE = timedelta(days=7)

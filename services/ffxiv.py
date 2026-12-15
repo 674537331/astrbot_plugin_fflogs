@@ -1,6 +1,5 @@
 import asyncio
 import html
-import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -9,10 +8,9 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from astrbot.api import logger
 
 from .http import create_http_client
-
-logger = logging.getLogger(__name__)
 
 CN_REGION = "China"
 PRICE_LIMIT = 5

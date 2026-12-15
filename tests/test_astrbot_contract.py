@@ -71,9 +71,26 @@ def test_config_schema_and_metadata_version():
 
     assert not {"proxy_url", "news_count", "show_low_impact_maintenance"} & schema.keys()
     assert not {"status", "news", "maint"} & schema["feature_switches"]["items"].keys()
-    assert "version: 2.2.0" in metadata
+    assert "version: 2.2.1" in metadata
     assert 'astrbot_version: ">=4.17,<5"' in metadata
     assert schema["client_secret"]["secret"] is True
     assert schema["feature_switches"]["items"]["wiki"]["default"] is True
     assert schema["reminder_types"]["default"] == []
     assert schema["mainline_patch_terminals"]["type"] == "dict"
+
+
+def test_services_use_astrbot_logger():
+    for path in (ROOT / "services").glob("*.py"):
+        nodes = list(ast.walk(ast.parse(path.read_text(encoding="utf-8"))))
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                assert all(alias.name.split(".")[0] != "logging" for alias in node.names), path
+            if isinstance(node, ast.ImportFrom):
+                assert (node.module or "").split(".")[0] != "logging", path
+        if any(isinstance(node, ast.Name) and node.id == "logger" for node in nodes):
+            assert any(
+                isinstance(node, ast.ImportFrom)
+                and node.module == "astrbot.api"
+                and any(alias.name == "logger" for alias in node.names)
+                for node in nodes
+            ), path

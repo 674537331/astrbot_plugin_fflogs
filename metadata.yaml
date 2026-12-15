@@ -9,7 +9,7 @@ help: |
   4. 使用 /ff14 wiki 关键词 查询统一游戏资料，使用 /ff14 wiki #编号 选择候选。
   5. 使用 /ff14 patch、/ff14 ocean、/ff14 fashion、/ff14 pvp、/ff14 events、/ff14 calendar 查询游戏资料。
   6. 使用 /ff14 subscribe 和 /ff14 unsubscribe 管理当前会话提醒。
-version: 2.2.0
+version: 2.2.1
 author: RyanVaderAN
 repo: https://github.com/674537331/astrbot_plugin_fflogs
 license: GPL-3.0

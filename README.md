@@ -2,7 +2,7 @@
 
 面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的 FF14 国服综合助手。本项目在原 `astrbot_plugin_fflogs` 上升级，保留仓库名、插件 ID、作者字段、FFLogs 配置和旧指令兼容。
 
-> 当前版本为 `2.2.0`。保留 `/ff14 wiki` 和 `search_ff14_wiki` 的公开名称，但底层资料源已迁移为 FFCafe XIVAPI v2，不再访问灰机 Wiki。
+> 当前版本为 `2.2.1`。保留 `/ff14 wiki` 和 `search_ff14_wiki` 的公开名称，但底层资料源已迁移为 FFCafe XIVAPI v2，不再访问灰机 Wiki。
 
 ## 功能
 
@@ -90,7 +90,7 @@ XIVAPI 提供的是游戏客户端静态数据，不等同于社区百科。无�
 
 ## 兼容与升级
 
-版本 2.2.0 继续要求 Python 3.10+、AstrBot `>=4.17,<5`。从旧版升级时保留 `client_id`、`client_secret`、现有保留功能的开关和订阅设置；旧版独立状态、新闻、维护命令及其子命令已移除，遗留的代理、新闻条数和维护显示范围配置不再读取。`wiki` 与 `wiki_llm_tool` 配置键继续有效，只更换底层数据源。提醒类型仍默认空列表；若希望接收主动消息，需要在后台配置提醒类型、目标并执行 `/ff14 subscribe`。
+版本 2.2.1 继续要求 Python 3.10+、AstrBot `>=4.17,<5`。从旧版升级时保留 `client_id`、`client_secret`、现有保留功能的开关和订阅设置；旧版独立状态、新闻、维护命令及其子命令已移除，遗留的代理、新闻条数和维护显示范围配置不再读取。`wiki` 与 `wiki_llm_tool` 配置键继续有效，只更换底层数据源。提醒类型仍默认空列表；若希望接收主动消息，需要在后台配置提醒类型、目标并执行 `/ff14 subscribe`。
 
 插件不导入或依赖 `astrbot_plugin_help`；所有公开 handler 都有命令 docstring，AstrBot 自带帮助系统可以自动收录。
 

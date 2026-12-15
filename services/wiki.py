@@ -7,18 +7,17 @@
 from __future__ import annotations
 
 import html
-import logging
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from astrbot.api import logger
+
 from .schedule import CHINA_TZ, future_et_windows
 from .storage import JsonStore, get_plugin_data_dir
 from .xivapi import XIVAPI_DOC_URL, XIVAPIRow, XIVAPIService
-
-logger = logging.getLogger(__name__)
 
 WIKI_CACHE_VERSION = 2
 WIKI_MAX_EXTRACT_LENGTH = 420
