@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from .config import as_bool
@@ -77,7 +80,7 @@ def eorzea_datetime(now: datetime | None = None) -> datetime:
     """Return the accelerated Eorzea timestamp for a real-world instant."""
 
     current = normalize_now(now)
-    return datetime.fromtimestamp(current.timestamp() * ET_SPEED, tz=CHINA_TZ)
+    return datetime.fromtimestamp(current.timestamp() * ET_SPEED, tz=timezone.utc)
 
 
 def eorzea_clock(now: datetime | None = None) -> str:
@@ -103,17 +106,17 @@ def real_time_for_et_clock(
 
 
 def parse_et_window(value: str) -> tuple[int, int] | None:
-    match = re.search(
-        r"(\d{1,2})(?::(\d{2}))?\s*(?:-|~|—|至|到)\s*"
+    match = re.fullmatch(
+        r"(?:[Ee][Tt]\s*)?(\d{1,2})(?::(\d{2}))?\s*(?:-|~|—|至|到)\s*"
         r"(\d{1,2})(?::(\d{2}))?",
-        value,
+        value.strip(),
     )
     if not match:
         return None
     start_hour, start_minute, end_hour, end_minute = match.groups()
     start = int(start_hour) * 60 + int(start_minute or 0)
     end = int(end_hour) * 60 + int(end_minute or 0)
-    if start >= 1440 or end >= 1440:
+    if start >= 1440 or end >= 1440 or int(start_minute or 0) >= 60 or int(end_minute or 0) >= 60:
         return None
     return start, end
 
@@ -132,9 +135,7 @@ def future_et_windows(
     current_day = math.floor(current_et / ET_SECONDS_PER_DAY)
     output: list[tuple[datetime, datetime, str]] = []
     for offset in range(0, 4):
-        start_absolute = (
-            (current_day + offset) * ET_SECONDS_PER_DAY + start_minutes * 60
-        )
+        start_absolute = (current_day + offset) * ET_SECONDS_PER_DAY + start_minutes * 60
         if start_absolute <= current_et:
             continue
         end_absolute = (current_day + offset) * ET_SECONDS_PER_DAY + end_minutes * 60
@@ -142,36 +143,58 @@ def future_et_windows(
             end_absolute += ET_SECONDS_PER_DAY
         start_real = datetime.fromtimestamp(start_absolute / ET_SPEED, tz=CHINA_TZ)
         end_real = datetime.fromtimestamp(end_absolute / ET_SPEED, tz=CHINA_TZ)
-        output.append((start_real, end_real, f"ET {start_minutes // 60:02d}:{start_minutes % 60:02d}-{end_minutes // 60:02d}:{end_minutes % 60:02d}"))
+        output.append(
+            (
+                start_real,
+                end_real,
+                f"ET {start_minutes // 60:02d}:{start_minutes % 60:02d}-{end_minutes // 60:02d}:{end_minutes % 60:02d}",
+            )
+        )
         if len(output) >= count:
             break
     return output
 
 
+@lru_cache(maxsize=1)
+def weather_tables() -> dict:
+    """Unambiguous fishing areas and CN WeatherRate weights."""
+    try:
+        return json.loads(
+            Path(__file__).with_name("weather_rates.json").read_text(encoding="utf-8")
+        )
+    except (ValueError, OSError):
+        return {}
+
+
 def weather_at_et_window(
-    zone: str,
-    et_absolute_seconds: float,
-    weather_profiles: dict[str, Any] | None = None,
+    zone: str, et_absolute_seconds: float, weather_profiles: dict[str, Any] | None = None
 ) -> str | None:
-    """Return an explicitly configured weather or ``None``.
-
-    A short repeating list is not the FFXIV weather-rate algorithm and used to
-    produce false weather-fish reminders.  Until a zone's WeatherRate table
-    is loaded from XIVAPI, the safe result is unknown.  Deployments may pass a
-    reviewed profile through configuration for deterministic tests or local
-    overrides; those values are never invented by the plugin.
-    """
-
-    if not isinstance(weather_profiles, dict):
+    slot = math.floor(et_absolute_seconds / (ET_WINDOW_HOURS * 3600))
+    if weather_profiles is not None:
+        profile = weather_profiles.get(zone)
+        return str(profile[slot % len(profile)]) if profile else None
+    table = weather_tables()
+    key = table.get("zones", {}).get(zone.strip())
+    if not key:
         return None
-    profile = next(
-        (values for name, values in weather_profiles.items() if str(name) in zone),
-        None,
+    days, part = divmod(slot, 3)
+    base = days * 100 + (part + 1) * 8 % 24
+    mixed = ((base << 11) ^ base) & 0xFFFFFFFF
+    target = ((mixed >> 8) ^ mixed) % 100
+    for name, weight in table["rates"][key]:
+        if target < weight:
+            return name
+        target -= weight
+    return None
+
+
+def weather_matches(zone: str, at: datetime, weather: str, previous: str = "") -> bool:
+    et = round(_et_absolute_seconds(at), 4)
+    return bool(
+        weather
+        and weather_at_et_window(zone, et) == weather
+        and (not previous or weather_at_et_window(zone, et - 8 * 3600) == previous)
     )
-    if not isinstance(profile, (list, tuple)) or not profile:
-        return None
-    weather_slot = int(et_absolute_seconds // (ET_WINDOW_HOURS * 3600))
-    return str(profile[weather_slot % len(profile)])
 
 
 def future_weather_windows(

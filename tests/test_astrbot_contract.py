@@ -71,12 +71,26 @@ def test_config_schema_and_metadata_version():
 
     assert not {"proxy_url", "news_count", "show_low_impact_maintenance"} & schema.keys()
     assert not {"status", "news", "maint"} & schema["feature_switches"]["items"].keys()
-    assert "version: 2.2.1" in metadata
+    assert "version: 2.3.0" in metadata
     assert 'astrbot_version: ">=4.17,<5"' in metadata
     assert schema["client_secret"]["secret"] is True
     assert schema["feature_switches"]["items"]["wiki"]["default"] is True
     assert schema["reminder_types"]["default"] == []
     assert schema["mainline_patch_terminals"]["type"] == "dict"
+
+
+def test_readme_command_table_has_complete_unique_rows():
+    rows = [
+        line.strip("|").split("|")
+        for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("| `/ff14 ")
+    ]
+    assert all(len(row) == 3 and all(cell.strip() for cell in row) for row in rows)
+    examples = {command.strip(): example.strip() for command, _, example in rows}
+    assert len(examples) == len(rows)
+    for name in ("diag", "subscribe", "unsubscribe"):
+        command = f"`/ff14 {name}`"
+        assert examples[command] == command
 
 
 def test_services_use_astrbot_logger():

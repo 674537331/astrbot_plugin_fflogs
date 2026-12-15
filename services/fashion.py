@@ -7,9 +7,10 @@ source does not contain a theme or an 80-point recommendation.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -22,6 +23,7 @@ from .http import create_http_client
 from .schedule import CHINA_TZ
 from .storage import JsonStore, get_plugin_data_dir
 
+PENDING = re.compile(r"待确认|待定|TBD|pending|coming soon|unknown", re.I)
 FASHION_REPORT_URL = "https://fashionreportxiv.com/"
 
 
@@ -76,7 +78,12 @@ class FashionService:
             image = soup.find("img")
             if image and image.get("src"):
                 image_url = urljoin(source_url, str(image["src"]))
-        confirmed = bool(theme and easy_80)
+        confirmed = bool(
+            theme
+            and easy_80
+            and not PENDING.search(easy_80 + theme)
+            and re.search(r"[:：]|染色|dye", easy_80, re.I)
+        )
         return FashionReport(
             week=week,
             theme=theme or "主题待确认",
@@ -100,28 +107,70 @@ class FashionService:
         payload["cached_at"] = datetime.now(CHINA_TZ).isoformat(timespec="seconds")
         self.cache.write(payload)
 
+    @staticmethod
+    def current_week(now: datetime | None = None) -> str:
+        anchor = datetime(2018, 1, 30, 16, tzinfo=CHINA_TZ)
+        return str(((now or datetime.now(CHINA_TZ)) - anchor) // timedelta(days=7) + 1)
+
+    @classmethod
+    def parse_state(cls, state: dict) -> FashionReport:
+        meta = state.get("lastOptions") or {}
+        week = str(meta.get("week", ""))
+        theme = str(meta.get("reportTitle") or "").strip()
+        plan = state.get("easy80") or {}
+        parts = [
+            f"{p['slot']}：{p['name']}"
+            for p in plan.get("itemPairs", [])
+            if isinstance(p, dict) and p.get("name") and p.get("slot")
+        ]
+        parts.extend(f"{k}染色：{v}" for k, v in (plan.get("dyes") or {}).items() if v)
+        current = cls.current_week()
+        if (
+            week != current
+            or state.get("easy80Fresh") is not True
+            or not parts
+            or not theme
+            or PENDING.search(theme + str(parts))
+        ):
+            return FashionReport(
+                current,
+                theme if week == current and theme else "主题待确认",
+                "80分方案待确认",
+                FASHION_REPORT_URL,
+            )
+        return FashionReport(
+            week, theme, "80分方案：" + "、".join(parts)[:410], FASHION_REPORT_URL, confirmed=True
+        )
+
     async def query(self) -> FashionReport:
         try:
-            async with create_http_client(self.config, timeout=15.0) as client:
-                response = await client.get(FASHION_REPORT_URL)
+            async with create_http_client(self.config, timeout=12.0) as client:
+                response = await client.get(FASHION_REPORT_URL + "api/report-state")
                 response.raise_for_status()
-                report = self.parse_html(response.text)
-            if report.confirmed:
-                self._write_cache(report)
-                return report
-            cached = self._read_cache()
-            return cached or report
-        except (httpx.HTTPError, OSError, ValueError) as exc:
-            logger.warning("时尚评鉴数据获取失败: %s", type(exc).__name__)
-            cached = self._read_cache()
-            if cached:
-                return FashionReport(**{**asdict(cached), "cached_at": "本地缓存"})
+                report = self.parse_state(response.json())
+        except (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError) as exc:
+            logger.warning("时尚评鉴数据获取失败：%s", type(exc).__name__)
+            cached = await asyncio.to_thread(self._read_cache)
+            if (
+                cached
+                and cached.confirmed
+                and cached.week == self.current_week()
+                and cached.cached_at
+                and not PENDING.search(cached.easy_80)
+            ):
+                return cached
             return FashionReport(
-                week="未知",
-                theme="主题待确认",
-                easy_80="80分方案待确认；数据源暂时不可用。",
-                source_url=FASHION_REPORT_URL,
+                self.current_week(),
+                "主题待确认",
+                "80分方案待确认，数据源暂时不可用。",
+                FASHION_REPORT_URL,
             )
+        if report.confirmed:
+            try:
+                await asyncio.to_thread(self._write_cache, report)
+            except OSError:
+                logger.warning("时尚评鉴缓存写入失败")
+        return report
 
     @staticmethod
     def format_report(report: FashionReport) -> str:

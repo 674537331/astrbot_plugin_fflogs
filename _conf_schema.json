@@ -166,7 +166,7 @@
   },
   "reminder_types": {
     "description": "主动提醒类型",
-    "hint": "2.1.0 升级后默认不选择任何提醒，避免升级后意外推送",
+    "hint": "默认不选择任何提醒。勾选类型后，在需要推送的会话中使用 /ff14 subscribe 订阅。",
     "type": "list",
     "options": [
       "daily_refresh",
@@ -273,7 +273,17 @@
             "default": ""
           },
           "zone": {
-            "description": "钓场",
+            "description": "钓场或地图全名，例如拉诺西亚低地",
+            "type": "string",
+            "default": ""
+          },
+          "weather": {
+            "description": "目标天气，例如小雨",
+            "type": "string",
+            "default": ""
+          },
+          "previous_weather": {
+            "description": "前置天气，留空表示不限",
             "type": "string",
             "default": ""
           },

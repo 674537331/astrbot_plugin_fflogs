@@ -1,13 +1,19 @@
+import asyncio
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from astrbot.api import logger
+
+from . import raids
 from .http import config_text, create_http_client
+from .raids import FIGHTS
+from .raids import SAVAGE_DIFFICULTY_ID as SAVAGE_DIFFICULTY_ID
 
 FFLOGS_TOKEN_URL = "https://cn.fflogs.com/oauth/token"
 FFLOGS_API_URL = "https://cn.fflogs.com/api/v2/client"
-SAVAGE_DIFFICULTY_ID = 101
+
 
 JOB_MAP = {
     "Paladin": "骑士",
@@ -33,106 +39,12 @@ JOB_MAP = {
     "Pictomancer": "画家",
 }
 
-SAVAGE_BOSS_MAP = {
-    105: "M12S",
-    104: "M12S-门",
-    103: "M11S",
-    102: "M10S",
-    101: "M9S",
-    100: "M8S",
-    99: "M7S",
-    98: "M6S",
-    97: "M5S",
-    96: "M4S",
-    95: "M3S",
-    94: "M2S",
-    93: "M1S",
-    92: "P12S",
-    91: "P11S",
-    90: "P10S",
-    89: "P9S",
-    87: "P8S",
-    86: "P7S",
-    85: "P6S",
-    84: "P5S",
-    82: "P4S",
-    81: "P3S",
-    80: "P2S",
-    79: "P1S",
-}
 
-ULTIMATE_BOSS_MAP = {
-    1060: "绝巴哈",
-    1061: "绝神兵",
-    1062: "绝亚",
-    1065: "绝龙诗",
-    1068: "绝欧",
-    1073: "绝巴哈",
-    1074: "绝神兵",
-    1075: "绝亚",
-    1076: "绝龙诗",
-    1077: "绝欧",
-    1079: "绝伊甸",
-    1085: "绝妖星乱舞",
-}
+def zone_rankings(fights):
+    return tuple(dict.fromkeys((f.key, f.zone, f.difficulty) for f in fights))
 
-SAVAGE_ZONE_RANKINGS = (
-    ("s73", 73, SAVAGE_DIFFICULTY_ID),
-    ("s68", 68, SAVAGE_DIFFICULTY_ID),
-    ("s63", 63, SAVAGE_DIFFICULTY_ID),
-    ("s54", 54, SAVAGE_DIFFICULTY_ID),
-    ("s49", 49, SAVAGE_DIFFICULTY_ID),
-    ("s44", 44, SAVAGE_DIFFICULTY_ID),
-)
-ULTIMATE_ZONE_RANKINGS = (
-    ("u_dmu", 76, None),
-    ("u_fru", 65, None),
-    ("u_7x_legacy", 59, None),
-    ("u_5x", 53, None),
-    ("u_4x", 45, None),
-    ("u_3x", 43, None),
-)
-FFLOGS_ZONE_RANKINGS = SAVAGE_ZONE_RANKINGS + ULTIMATE_ZONE_RANKINGS
-SAVAGE_ZONE_ALIASES = {alias for alias, _, _ in SAVAGE_ZONE_RANKINGS}
 
-ULTIMATE_DISPLAY_ORDER = [
-    "绝妖星乱舞",
-    "绝伊甸",
-    "绝欧",
-    "绝龙诗",
-    "绝亚",
-    "绝神兵",
-    "绝巴哈",
-]
-SAVAGE_70_DISPLAY_ORDER = [
-    "M12S",
-    "M12S-门",
-    "M11S",
-    "M10S",
-    "M9S",
-    "M8S",
-    "M7S",
-    "M6S",
-    "M5S",
-    "M4S",
-    "M3S",
-    "M2S",
-    "M1S",
-]
-SAVAGE_60_DISPLAY_ORDER = [
-    "P12S",
-    "P11S",
-    "P10S",
-    "P9S",
-    "P8S",
-    "P7S",
-    "P6S",
-    "P5S",
-    "P4S",
-    "P3S",
-    "P2S",
-    "P1S",
-]
+FFLOGS_ZONE_RANKINGS = zone_rankings(FIGHTS)
 
 
 class FFLogsConfigurationError(ValueError):
@@ -145,7 +57,7 @@ class FFLogsAPIError(RuntimeError):
 
 @dataclass(frozen=True)
 class RankingResult:
-    percent: float
+    percent: float | None
     job: str
 
 
@@ -154,11 +66,16 @@ class FFLogsService:
         self.config = config
         self.token: str | None = None
         self.token_expiry = 0.0
+        self._auth_lock = asyncio.Lock()
+        self._directory_lock = asyncio.Lock()
+        self._directory_at = 0.0
+        self._extras = []
+        self._directory_ok = False
 
     @staticmethod
-    def build_zone_rankings_query() -> str:
+    def build_zone_rankings_query(zones=FFLOGS_ZONE_RANKINGS) -> str:
         lines = []
-        for alias, zone_id, difficulty_id in FFLOGS_ZONE_RANKINGS:
+        for alias, zone_id, difficulty_id in zones:
             args = f"zoneID: {zone_id}"
             if difficulty_id is not None:
                 args += f", difficulty: {difficulty_id}"
@@ -185,26 +102,6 @@ class FFLogsService:
                 except (TypeError, ValueError):
                     continue
         return None
-
-    @classmethod
-    def get_ranking_display_name(
-        cls,
-        alias: str,
-        zone: dict[str, Any],
-        ranking: dict[str, Any],
-    ) -> str | None:
-        encounter = ranking.get("encounter")
-        if not isinstance(encounter, dict):
-            return None
-        encounter_id = encounter.get("id")
-
-        if encounter_id in SAVAGE_BOSS_MAP:
-            difficulty_id = cls.get_difficulty_id(ranking, zone)
-            if alias not in SAVAGE_ZONE_ALIASES or difficulty_id != SAVAGE_DIFFICULTY_ID:
-                return None
-            return SAVAGE_BOSS_MAP[encounter_id]
-
-        return ULTIMATE_BOSS_MAP.get(encounter_id)
 
     async def _get_token(self) -> None:
         client_id = config_text(self.config, "client_id")
@@ -234,8 +131,8 @@ class FFLogsService:
         self.token = token
         self.token_expiry = time.time() + max(expires_in - 60, 0)
 
-    def _build_query(self) -> str:
-        rankings = self.build_zone_rankings_query()
+    def _build_query(self, zones=FFLOGS_ZONE_RANKINGS) -> str:
+        rankings = self.build_zone_rankings_query(zones)
         return f"""
         query ($name: String, $server: String, $region: String) {{
           characterData {{
@@ -246,41 +143,69 @@ class FFLogsService:
         }}
         """
 
-    async def _fetch_character(self, character_name: str, server_name: str):
-        variables = {
-            "name": character_name,
-            "server": server_name,
-            "region": "CN",
-        }
+    async def _post(self, query, variables):
         for attempt in range(2):
-            if not self.token or time.time() >= self.token_expiry:
-                await self._get_token()
-
-            async with create_http_client(self.config, timeout=25.0) as client:
+            async with self._auth_lock:
+                if not self.token or time.time() >= self.token_expiry:
+                    await self._get_token()
+                token = self.token
+            async with create_http_client(self.config, timeout=20.0) as client:
                 response = await client.post(
                     FFLOGS_API_URL,
-                    headers={"Authorization": f"Bearer {self.token}"},
-                    json={"query": self._build_query(), "variables": variables},
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"query": query, "variables": variables},
                 )
-
-            if response.status_code == 401 and attempt == 0:
-                self.token = None
+            if response.status_code == 401 and not attempt:
+                async with self._auth_lock:
+                    if self.token == token:
+                        self.token = None
                 continue
             response.raise_for_status()
-            data = response.json()
-            errors = data.get("errors")
-            if errors:
-                raise FFLogsAPIError(f"FFLogs GraphQL errors: {errors!r}")
-            return data.get("data", {}).get("characterData", {}).get("character")
+            return response.json()
+        raise FFLogsAPIError("FFLogs authentication failed")
 
-        raise FFLogsAPIError("FFLogs authentication failed after token refresh")
+    async def _load_directory(self):
+        async with self._directory_lock:
+            if time.monotonic() < self._directory_at:
+                return
+            try:
+                payload = await asyncio.wait_for(
+                    self._post(
+                        "{worldData{expansions{id zones{id name encounters{id name}}}}}", {}
+                    ),
+                    timeout=12,
+                )
+                expansions = payload["data"]["worldData"]["expansions"]
+                if payload.get("errors") or not any(
+                    z.get("id") == 62 for e in expansions for z in e.get("zones") or []
+                ):
+                    raise FFLogsAPIError("FFLogs directory unavailable")
+                self._extras = raids.optional_fights(expansions)
+                self._directory_ok = True
+                self._directory_at = time.monotonic() + 21600
+            except FFLogsConfigurationError:
+                raise
+            except Exception as exc:
+                self._directory_ok = False
+                self._directory_at = time.monotonic() + 120
+                logger.warning("FFLogs 扩展目录不可用：%s", type(exc).__name__)
+
+    async def _fetch_character(self, character_name, server_name, fights):
+        variables = {"name": character_name, "server": server_name, "region": "CN"}
+        payload = await self._post(self._build_query(zone_rankings(fights)), variables)
+        data = (payload.get("data") or {}).get("characterData") or {}
+        if "character" not in data or (payload.get("errors") and not data["character"]):
+            raise FFLogsAPIError("FFLogs 未返回可用战绩")
+        return data["character"], bool(payload.get("errors"))
 
     @classmethod
     def extract_results(
         cls,
         character_data: Mapping[str, Any],
+        fights=None,
     ) -> dict[str, RankingResult]:
         results: dict[str, RankingResult] = {}
+        lookup = {(f.key, f.encounter): f for f in (FIGHTS if fights is None else fights)}
         for alias, zone in character_data.items():
             if not isinstance(zone, dict):
                 continue
@@ -291,17 +216,35 @@ class FFLogsService:
             for ranking in rankings:
                 if not isinstance(ranking, dict):
                     continue
-                name = cls.get_ranking_display_name(alias, zone, ranking)
-                if not name:
+                encounter = ranking.get("encounter")
+                if not isinstance(encounter, dict):
                     continue
-                try:
-                    percent = float(ranking.get("rankPercent") or 0)
-                except (TypeError, ValueError):
-                    percent = 0.0
+                fight = lookup.get((alias, encounter.get("id")))
+                if not fight or (
+                    fight.difficulty and cls.get_difficulty_id(ranking, zone) != fight.difficulty
+                ):
+                    continue
+                name = fight.name
+                kills = ranking.get("totalKills")
+                if kills == 0:
+                    continue
+                if ranking.get("rankPercent") is None:
+                    if type(kills) is not int or kills < 1:
+                        continue
+                    percent = None
+                else:
+                    try:
+                        percent = float(ranking["rankPercent"])
+                    except (TypeError, ValueError):
+                        continue
+                    if not 0 <= percent <= 100:
+                        continue
                 spec_name = str(ranking.get("spec") or "")
                 result = RankingResult(percent, JOB_MAP.get(spec_name, spec_name))
                 current = results.get(name)
-                if current is None or result.percent > current.percent:
+                if current is None or (
+                    percent is not None and (current.percent is None or percent > current.percent)
+                ):
                     results[name] = result
         return results
 
@@ -314,41 +257,54 @@ class FFLogsService:
         for name in display_order:
             result = results.get(name)
             if result is not None:
+                score = "已通关，暂无分位" if result.percent is None else f"{result.percent:>4.1f}"
                 lines.append(
-                    f"  {name.ljust(8)}: {result.percent:>4.1f} ({result.job})",
+                    f"  {name.ljust(8)}: {score}" + (f" ({result.job})" if result.job else ""),
                 )
+        if not lines and len(display_order) == 1:
+            return [f"  {display_order[0]} · 暂无记录"]
         return lines or ["  暂无记录"]
 
     @classmethod
-    def format_results(
-        cls,
-        character_name: str,
-        server_name: str,
-        results: Mapping[str, RankingResult],
-    ) -> str:
-        message = [f"📊 FFLogs 战绩: {character_name} @ {server_name}"]
-        sections = (
-            ("绝境战", ULTIMATE_DISPLAY_ORDER),
-            ("7.x 阿卡狄亚", SAVAGE_70_DISPLAY_ORDER),
-            ("6.x 万魔殿", SAVAGE_60_DISPLAY_ORDER),
-        )
-        for title, order in sections:
-            message.append(f"\n【{title}】")
-            message.extend(cls._ranking_lines(results, order))
+    def format_results(cls, character_name, server_name, results, fights=None):
+        selected = FIGHTS if fights is None else fights
+        message = [f"📊 FFLogs 战绩 · {character_name} @ {server_name}"]
+        for group in raids.GROUPS:
+            names = list(dict.fromkeys(f.name for f in selected if f.group == group))
+            if names:
+                message.append(f"\n【{group}】")
+                message.extend(cls._ranking_lines(results, names))
         return "\n".join(message)
 
-    async def query(self, character_name: str, server_name: str) -> str:
+    async def query(self, character_name: str, server_name: str, duty: str = "") -> str:
         character_name = character_name.strip()
         server_name = server_name.strip()
         if not character_name or not server_name:
             return "❌ 角色名和服务器名不能为空。"
-
-        character_data = await self._fetch_character(character_name, server_name)
-        if not isinstance(character_data, dict):
-            return f"❌ 未找到角色: {character_name} @ {server_name}"
-        results = self.extract_results(character_data)
-        return self.format_results(
-            character_name,
-            server_name,
-            results,
+        key = raids.normalize(duty)
+        fights = raids.select_fights(FIGHTS, duty)
+        directory = not fights or not key or key in raids.ALL_7
+        if directory:
+            await self._load_directory()
+            fights = raids.select_fights(FIGHTS + self._extras, duty)
+        if not fights:
+            if raids.group_for(key) in raids.SIDE:
+                return (
+                    "⚠️ FFLogs 暂未提供可确认的该副本排行。"
+                    if self._directory_ok
+                    else "⚠️ FFLogs 副本目录暂不可用，请重试。"
+                )
+            return (
+                "❌ 未识别副本。可填写 M1S、M12S、绝伊甸、极恩欧、幻神龙、灭云、血塔、魔塔或 7.x。"
+            )
+        character, partial = await self._fetch_character(character_name, server_name, fights)
+        if not isinstance(character, dict):
+            return f"❌ 未找到角色：{character_name} @ {server_name}"
+        text = self.format_results(
+            character_name, server_name, self.extract_results(character, fights), fights
         )
+        if partial:
+            text += "\n⚠️ 部分副本接口失败，结果可能不完整。"
+        if directory and not self._directory_ok:
+            text += "\n⚠️ 扩展目录不可用，异闻、深读和深想排行可能不完整。"
+        return text

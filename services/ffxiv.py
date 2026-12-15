@@ -46,36 +46,42 @@ class FFXIVService:
     def _xivapi_query_value(value: str) -> str:
         return value.replace("\\", "\\\\").replace('"', '\\"')
 
-    async def _search_item_id(
-        self,
-        client: httpx.AsyncClient,
-        item_name: str,
-    ) -> tuple[int | None, str | None]:
-        params = {
-            "sheets": "Item",
-            "fields": "Name",
-            "query": f'Name~"{self._xivapi_query_value(item_name)}"',
-            "limit": 10,
-            "language": "chs",
-        }
-        response = await client.get(XIVAPI_SEARCH_URL, params=params)
-        response.raise_for_status()
-        results = response.json().get("results", [])
-        if not isinstance(results, list) or not results:
-            return None, None
-
-        for item in results:
-            if not isinstance(item, dict):
+    @staticmethod
+    def _price_candidates(payload: Any) -> list[tuple[int, str]]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise FFXIVAPIError("invalid item search response")
+        candidates = {}
+        for item in payload["results"]:
+            if not isinstance(item, dict) or not isinstance(item.get("fields"), dict):
                 continue
-            name = item.get("fields", {}).get("Name", "")
-            if isinstance(name, str) and name.casefold() == item_name.casefold():
-                return item.get("row_id"), name
+            row_id = item.get("row_id")
+            name = item["fields"].get("Name")
+            if type(row_id) is int and row_id > 0 and isinstance(name, str) and name.strip():
+                candidates[row_id] = name.strip()
+        return list(candidates.items())
 
-        first = results[0]
-        if not isinstance(first, dict):
-            return None, None
-        name = first.get("fields", {}).get("Name")
-        return first.get("row_id"), name if isinstance(name, str) else None
+    async def find_items(self, item_name: str) -> list[tuple[int, str]]:
+        item_name = item_name.strip()
+        if not item_name:
+            return []
+        escaped = self._xivapi_query_value(item_name)
+        params = {"sheets": "Item", "fields": "Name", "language": "chs", "limit": 20}
+        async with create_http_client(self.config, timeout=12) as client:
+            for operator in ("=", "~"):
+                query = f'Name{operator}"{escaped}"'
+                response = await client.get(XIVAPI_SEARCH_URL, params={**params, "query": query})
+                response.raise_for_status()
+                candidates = self._price_candidates(response.json())
+                exact = [(i, n) for i, n in candidates if n.casefold() == item_name.casefold()]
+                if exact:
+                    return exact[:5]
+        return candidates[:5]
+
+    @staticmethod
+    def format_prices_choice(items):
+        return "🔎 找到多个物品，5 分钟内回复 /ff14 price #编号 选择。\n" + "\n".join(
+            f"#{i} {name}" for i, (_, name) in enumerate(items, 1)
+        )
 
     @staticmethod
     def lowest_world_listings(listings: list[Any]) -> list[dict[str, Any]]:
@@ -115,11 +121,15 @@ class FFXIVService:
         if not item_name:
             return "❌ 物品名不能为空。"
 
-        async with create_http_client(self.config, timeout=15.0) as client:
-            item_id, real_name = await self._search_item_id(client, item_name)
-            if item_id is None or not real_name:
-                return f"❌ 未找到物品: {item_name}，请检查名称。"
+        items = await self.find_items(item_name)
+        if not items:
+            return f"❌ 未找到物品：{item_name}，请检查名称。"
+        if len(items) > 1:
+            return self.format_prices_choice(items)
+        return await self.prices_for_id(*items[0])
 
+    async def prices_for_id(self, item_id: int, real_name: str) -> str:
+        async with create_http_client(self.config, timeout=15.0) as client:
             # No listings limit: a global top-N listing cap can contain only one world.
             # Request just the necessary fields to keep the regional response small.
             response = await client.get(
@@ -130,6 +140,8 @@ class FFXIVService:
                     "listings.quantity,listings.hq",
                 },
             )
+            if response.status_code == 404:
+                return f"💵 【{real_name}】未找到市场记录，物品可能不可交易或尚未有人上传价格。"
             response.raise_for_status()
             payload = response.json()
             if not isinstance(payload, dict) or not isinstance(payload.get("listings"), list):
@@ -148,7 +160,9 @@ class FFXIVService:
             )
         if len(ranked) < PRICE_LIMIT:
             message.append("当前有效在售数据不足 5 个服务器。")
-        message.append("数据来源：Universalis 玩家上传的在售记录，可能滞后；NQ/HQ 混合排序，不含税。")
+        message.append(
+            "数据来源：Universalis 玩家上传的在售记录，可能滞后；NQ/HQ 混合排序，不含税。"
+        )
         return "\n".join(message)
 
     @staticmethod
@@ -275,6 +289,8 @@ class FFXIVService:
                     int(start_minute),
                     tzinfo=CHINA_TZ,
                 )
+                if end_month and not end_year and end_month_int < start_month_int:
+                    end_year_int += 1
                 end_at = datetime(
                     end_year_int,
                     end_month_int,
@@ -284,6 +300,8 @@ class FFXIVService:
                     tzinfo=CHINA_TZ,
                 )
                 if end_at < start_at:
+                    if end_day:
+                        return None, None
                     end_at += timedelta(days=1)
                 return start_at, end_at
 
@@ -309,7 +327,9 @@ class FFXIVService:
                     now,
                 )
                 end_at = datetime(
-                    int(end_year or start_year_int),
+                    int(end_year)
+                    if end_year
+                    else start_year_int + int(bool(end_month) and int(end_month) < start_month_int),
                     int(end_month or start_month_int),
                     int(end_day),
                     23,
@@ -323,6 +343,8 @@ class FFXIVService:
                     start_day_int,
                     tzinfo=CHINA_TZ,
                 )
+                if end_at < start_at:
+                    return None, None
                 return start_at, end_at
         except ValueError:
             return None, None
@@ -420,7 +442,7 @@ class FFXIVService:
             if event and self._event_enabled(self.config, event.category):
                 events.append(event)
         events.sort(key=lambda event: event.start_at or datetime.max.replace(tzinfo=CHINA_TZ))
-        return events[:6]
+        return events
 
     @staticmethod
     def format_events(events: list[EventItem]) -> str:
@@ -429,8 +451,7 @@ class FFXIVService:
         lines = ["🎉 当前及未来30天限时活动"]
         for index, event in enumerate(events[:6], start=1):
             lines.append(
-                f"{index}. [{event.category}] {event.title}\n"
-                f"时间：{event.date_text}\n{event.url}",
+                f"{index}. [{event.category}] {event.title}\n时间：{event.date_text}\n{event.url}",
             )
         return "\n".join(lines)
 
@@ -461,7 +482,5 @@ class FFXIVService:
             publish = str(item.get("PublishDate", "")).split(" ")[0].replace("/", "-")
             lines.append(f"{index}. [{publish}] {title}\n{self.official_news_url(item)}")
         if requested:
-            lines.append(
-                "资料数据源：FFCafe XIVAPI v2；版本详情以以上国服官方公告为准。"
-            )
+            lines.append("资料数据源：FFCafe XIVAPI v2；版本详情以以上国服官方公告为准。")
         return "\n".join(lines)

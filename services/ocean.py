@@ -9,27 +9,34 @@ from typing import Any
 
 from .schedule import CHINA_TZ, format_countdown, normalize_now
 
-# Versioned epoch for the schedule introduced with Ocean Fishing.  The exact
-# route order can be overridden from the backend config when the CN service
-# changes; it is no longer tied to an arbitrary future date.
-OCEAN_ROTATION_VERSION = "5.2-cn"
-OCEAN_REFERENCE_DATE = datetime(2020, 2, 18, tzinfo=CHINA_TZ)
+OCEAN_ROTATION_VERSION = "7.5-cn"
+OCEAN_REFERENCE_DATE = datetime.fromtimestamp(748800, tz=CHINA_TZ)
 OCEAN_INTERVAL = timedelta(hours=2)
-
-DEFAULT_ROUTES = (
-    ("梅尔托尔海峡：西侧", ("梅尔托尔", "西侧", "海钓")),
-    ("梅尔托尔海峡：东侧", ("梅尔托尔", "东侧", "海钓")),
-    ("红玉海", ("红玉海", "赤海", "海钓")),
-    ("太阳神草原外海", ("太阳神", "萨维奈", "海钓")),
-    ("北洋", ("北洋", "冰海", "海钓")),
+# CN IKDRouteTable has twelve blocks of twelve departures, each shifted
+# one slot. The two columns are simultaneous voyages. Three IDs per route.
+SLOTS = (
+    (7, 19),
+    (10, 13),
+    (1, 19),
+    (4, 16),
+    (8, 20),
+    (11, 14),
+    (2, 20),
+    (5, 17),
+    (9, 21),
+    (12, 15),
+    (3, 21),
+    (6, 18),
 )
-
-ACHIEVEMENT_FISH_ROUTES = {
-    "海之都": ("梅尔托尔", "梅尔托尔海峡"),
-    "红玉海的传说": ("红玉海", "赤海"),
-    "萨维奈的传说": ("萨维奈", "太阳神草原"),
-    "冰海的传说": ("冰海", "北洋"),
-}
+DEFAULT_ROUTES = (
+    ("梅尔托尔海峡北", ("梅尔托尔北", "北洋", "冰海", "冰海的传说", "海之都")),
+    ("罗塔诺海", ("罗塔诺",)),
+    ("绯汐海", ("绯汐",)),
+    ("罗斯利特湾", ("罗斯利特",)),
+    ("无二江", ("无二江下游",)),
+    ("红玉海", ("赤海", "红玉海的传说")),
+    ("萨维奈岛", ("萨维奈", "萨维奈的传说")),
+)
 
 
 @dataclass(frozen=True)
@@ -67,71 +74,64 @@ class OceanService:
 
     def reference_date(self) -> datetime:
         value = self._rotation_config().get("reference_date")
-        if not isinstance(value, str) or not value.strip():
-            return OCEAN_REFERENCE_DATE
-        try:
-            return normalize_now(datetime.fromisoformat(value.replace("Z", "+00:00")))
-        except ValueError:
-            return OCEAN_REFERENCE_DATE
+        if isinstance(value, str) and value.strip():
+            try:
+                return normalize_now(datetime.fromisoformat(value.replace("Z", "+00:00")))
+            except ValueError:
+                pass
+        if self.routes() is not DEFAULT_ROUTES:
+            return datetime(2020, 2, 18, tzinfo=CHINA_TZ)
+        return OCEAN_REFERENCE_DATE
 
-    def _next_departure(self, now: datetime) -> datetime:
-        elapsed = (now - self.reference_date()).total_seconds()
-        intervals = math.floor(elapsed / OCEAN_INTERVAL.total_seconds()) + 1
-        return self.reference_date() + intervals * OCEAN_INTERVAL
-
-    def _matching_route(self, query: str) -> tuple[str, str] | None:
-        normalized = query.strip().casefold()
-        if not normalized:
-            return None
-        for achievement, keywords in ACHIEVEMENT_FISH_ROUTES.items():
-            if normalized in achievement.casefold() or achievement.casefold() in normalized:
-                return achievement, " ".join(keywords)
-        for route, keywords in self.routes():
-            if any(
-                normalized in keyword.casefold() or keyword.casefold() in normalized
-                for keyword in keywords
-            ):
-                return query.strip(), " ".join(keywords)
-            if normalized in route.casefold() or route.casefold() in normalized:
-                return query.strip(), route
-        return None
+    def matching_routes(self, query: str) -> set[str]:
+        routes = self.routes()
+        if not query.strip():
+            return {name for name, _ in routes}
+        key = query.strip().casefold().removesuffix("航线")
+        if not key:
+            return set()
+        if routes is DEFAULT_ROUTES and key in ("近海", "远洋"):
+            return {name for name, _ in (routes[:4] if key == "近海" else routes[4:])}
+        for partial in (False, True):
+            found = {
+                name
+                for name, aliases in routes
+                if any(
+                    (key in label.casefold() if partial else key == label.casefold())
+                    for label in (name, *aliases)
+                )
+            }
+            if found:
+                return found if len(found) == 1 else set()
+        return set()
 
     def future_voyages(
-        self,
-        query: str = "",
-        now: datetime | None = None,
-        count: int = 3,
+        self, query: str = "", now: datetime | None = None, count: int = 3
     ) -> list[OceanVoyage]:
-        current = normalize_now(now)
-        target = self._matching_route(query)
-        departures: list[OceanVoyage] = []
-        departure = self._next_departure(current)
-        sequence = self.routes()
-        for _ in range(0, 60):
-            route_index = math.floor(
-                (departure - self.reference_date()) / OCEAN_INTERVAL,
-            ) % len(sequence)
-            route, keywords = sequence[route_index]
-            if target is None:
-                matches = True
+        matches = self.matching_routes(query)
+        if not matches or count <= 0:
+            return []
+        routes = self.routes()
+        reference = self.reference_date()
+        first = math.floor((normalize_now(now) - reference) / OCEAN_INTERVAL) + 1
+        output = []
+        for index in range(first, first + max(144, len(routes)) * count):
+            if routes is DEFAULT_ROUTES:
+                slot = index % 144
+                ids = SLOTS[(slot + slot // 12) % 12]
+                options = [routes[(r - 1) // 3][0] for r in ids]
             else:
-                target_tokens = tuple(token for token in target[1].split() if token)
-                matches = any(
-                    token.casefold() in f"{route} {' '.join(keywords)}".casefold()
-                    for token in target_tokens
-                )
-            if matches:
-                departures.append(
+                options = [routes[index % len(routes)][0]]
+            selected = [v for v in options if v in matches]
+            if selected:
+                output.append(
                     OceanVoyage(
-                        depart_at=departure,
-                        route=route,
-                        matched_target=target[0] if target else "",
-                    ),
+                        reference + index * OCEAN_INTERVAL, " / ".join(selected), query.strip()
+                    )
                 )
-                if len(departures) >= max(count, 1):
+                if len(output) == count:
                     break
-            departure += OCEAN_INTERVAL
-        return departures
+        return output
 
     def format_voyages(
         self,
@@ -139,15 +139,15 @@ class OceanService:
         now: datetime | None = None,
     ) -> str:
         current = normalize_now(now)
-        target = self._matching_route(query) if query.strip() else None
+        target = query.strip()
         voyages = self.future_voyages(query, current, 3)
-        if query.strip() and target is None:
+        if target and not voyages:
             return f"❌ 未识别海钓路线或成就鱼“{query.strip()}”，请改用路线名或成就鱼名。"
         if not voyages:
             return "🌊 未来没有匹配的海钓航班。"
         heading = "🌊 未来3班海钓航班"
         if target:
-            heading += f"（匹配：{target[0]}）"
+            heading += f"（匹配：{target}）"
         lines = [heading]
         for voyage in voyages:
             lines.append(
