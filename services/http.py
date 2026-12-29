@@ -4,7 +4,7 @@ from typing import Any
 import httpx
 
 USER_AGENT = (
-    "astrbot_plugin_fflogs/2.4.1 "
+    "astrbot_plugin_fflogs/2.5.0 "
     "(FF14 Assistant; +https://github.com/674537331/astrbot_plugin_fflogs)"
 )
 

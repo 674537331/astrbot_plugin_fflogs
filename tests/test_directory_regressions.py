@@ -64,7 +64,7 @@ def test_logs_dawntrail_scope_is_independent_of_full_directory(online):
         asyncio.run(service.query("角色", "白银乡", key))
         fights = service._fetch_character.await_args.args[-1]
         assert len(fights) == (40 if online else 37)
-        assert not {43, 45, 53, 59, 500, 601}.intersection(f.zone for f in fights)
+        assert not {19, 23, 30, 32, 43, 45, 53, 59, 500, 601}.intersection(f.zone for f in fights)
         assert {f.zone for f in fights if f.group in raids.SIDE} == (
             {501, 502, 503} if online else set()
         )
@@ -72,7 +72,7 @@ def test_logs_dawntrail_scope_is_independent_of_full_directory(online):
     assert 59 in {e.fight.zone for e in browse}
     assert any(e.fight.zone == 500 for e in browse) == online
     asyncio.run(service.query("角色", "白银乡", "UWU"))
-    assert {f.zone for f in service._fetch_character.await_args.args[-1]} == {43, 59}
+    assert {f.zone for f in service._fetch_character.await_args.args[-1]} == {23, 30, 43, 59}
 
 
 def test_browsing_filters_do_not_spend_ranking_or_directory_points():
