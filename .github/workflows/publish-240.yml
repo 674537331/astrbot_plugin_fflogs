@@ -1,0 +1,20 @@
+name: Publish v2.4.0
+on:
+  push:
+    branches: [release/v2.4.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == '674537331/astrbot_plugin_fflogs'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish verified master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            - 新增 `/ff14 副本`，可按资料片、绝本、零式、人数和分区名浏览 FFLogs 副本目录，支持分页。
+            - 战绩查询支持动态目录中的战斗名、Boss ID 和分区ID/BossID。保留常用简称、M12S 门神与本体、旧绝本跨分区合并和原默认查询范围。
+            - 目录缓存 6 小时，插件重启后可复用。刷新失败时优先使用带时间的旧缓存，无缓存时使用内置目录。沿用现有 FFLogs 凭据和功能开关。
+        run: |
+          gh release create v2.4.0 --repo "$GITHUB_REPOSITORY" --target 6d7583ee63414680573989df9ffe6c062b8a9cce --title 'FF14 助手 v2.4.0' --notes "$NOTES" --latest
