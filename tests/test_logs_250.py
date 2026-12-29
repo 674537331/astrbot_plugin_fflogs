@@ -110,7 +110,46 @@ def test_summary_does_not_sum_counts_or_expose_lower_legacy_percentiles():
         text = run_query(service, key)
         assert "98.6" in text and text.count("绝神兵") == 1
         assert "中位" not in text and "通关" not in text and "76.0" not in text
-        assert "另有" not in text
+        assert "另有" not in text and "暂无记录" not in text
+
+
+@pytest.mark.parametrize("duty", ["", "7.x", "极神"])
+def test_summary_only_lists_groups_with_records(duty):
+    service = FFLogsService({})
+    service._load_directory = AsyncMock()
+    service._directory_ok = True
+    service._post = AsyncMock(return_value=character({
+        "z72": {"rankings": [row(1084, 0, 1)]},
+        "z66": {"rankings": [row(2061, None, 0)]},
+        "s73": {"rankings": []},
+    }))
+    text = run_query(service, duty)
+    assert text.count("【") == 1 and "【7.x 极神】" in text
+    assert "极恩欧" in text and "0.0" in text
+    assert "暂无记录" not in text and "另有" not in text
+
+
+@pytest.mark.parametrize("duty", ["", "7.x", "零式", "绝神兵", "M12S"])
+def test_no_empty_headings_and_failed_query_is_not_a_missing_record(duty):
+    service = FFLogsService({})
+    service._load_directory = AsyncMock()
+    service._directory_ok = True
+    service._fetch_character = AsyncMock(side_effect=[({}, False), ({}, True)])
+    empty = run_query(service, duty)
+    assert empty.count("暂无记录") == 1 and "【" not in empty and "另有" not in empty
+    failed = run_query(service, duty)
+    assert "不完整" in failed and "暂无记录" not in failed and "【" not in failed
+
+
+@pytest.mark.parametrize(("eid", "phase"), [(104, "门神"), (105, "本体")])
+def test_m12s_hides_the_phase_without_a_record(eid, phase):
+    service = FFLogsService({})
+    service._post = AsyncMock(return_value=character({
+        "s73": {"difficulty": 101, "rankings": [row(eid, 85, 3)]},
+    }))
+    text = run_query(service, "M12S")
+    assert text.count("【") == 1 and f"【M12S {phase}】" in text
+    assert "通关 3 次" in text and "暂无记录" not in text
 
 
 def test_m12s_summary_fields_stay_with_their_phase_and_best_row():
@@ -136,7 +175,7 @@ def test_invalid_optional_fields_do_not_discard_valid_ranking():
     assert "81.0" in text and "通关" not in text and "中位" not in text
 
 
-def test_dynamic_empty_groups_fold_but_unavailable_zones_are_not_counted():
+def test_dynamic_summary_omits_empty_groups_and_preserves_failure_warning():
     zones = [
         {"id": i, "name": f"分区{i}", "encounters": [{"id": i, "name": f"战斗{i}"}]}
         for i in range(700, 708)
@@ -149,7 +188,8 @@ def test_dynamic_empty_groups_fold_but_unavailable_zones_are_not_counted():
     text = run_query(service, "新资料片")
     assert text.count("暂无记录") == 1 and "另有" not in text
     text = run_query(service, "新资料片")
-    assert "已通关，暂无分位" in text and "另有 6 个分区暂无记录" in text
+    assert "已通关，暂无分位" in text and text.count("【") == 1
+    assert "暂无记录" not in text and "另有" not in text
     assert "不完整" in text and "分区707" not in text
 
 
