@@ -671,7 +671,7 @@ class FF14LogsPlugin(Star):
         active = self._scheduler_task and not self._scheduler_task.done()
         valid, issues = self._target_status()
         lines = [
-            "🩺 FF14 助手 v2.5.0 运行诊断",
+            "🩺 FF14 助手 v2.5.1 运行诊断",
             f"调度器 · {'运行中' if active else '未运行'}",
             f"提醒类型 {len(reminder_types(self.config))} 种 · 有效目标 {valid} · 跳过 {len(issues)}",
         ]

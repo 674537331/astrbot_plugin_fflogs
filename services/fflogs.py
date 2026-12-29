@@ -19,6 +19,8 @@ from .storage import JsonStore
 
 FFLOGS_TOKEN_URL = "https://cn.fflogs.com/oauth/token"
 FFLOGS_API_URL = "https://cn.fflogs.com/api/v2/client"
+MAX_COOLDOWN_SECONDS = 3600.0
+RETRY_BUDGET_SECONDS = 3.0
 
 
 OLD_DATA_CENTERS = {"陆行鸟", "莫古力", "猫小胖", "豆豆柴"}
@@ -80,17 +82,18 @@ class RateLimited(FFLogsAPIError):
 
 def retry_delay(header):
     """Retry-After may be either a delay in seconds or an HTTP date."""
-    if header:
+    if not header:
+        return 1.5
+    try:
+        delay = float(header)
+    except ValueError:
         try:
-            delay = float(header)
-            if math.isfinite(delay) and 0 <= delay <= 2147483647:
-                return delay
-        except ValueError:
-            try:
-                return max(0.0, parsedate_to_datetime(header).timestamp() - time.time())
-            except (TypeError, ValueError, OverflowError, OSError):
-                pass
-    return 1.5
+            delay = max(0.0, parsedate_to_datetime(header).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 1.5
+    if not math.isfinite(delay) or delay < 0:
+        return 1.5
+    return min(delay, MAX_COOLDOWN_SECONDS)
 
 
 class FFLogsService:
@@ -186,6 +189,18 @@ class FFLogsService:
         if remaining > 0:
             raise RateLimited(remaining)
 
+    async def _wait_for_retry(self, now):
+        # Concurrent 429s may move the shared deadline, never this request's budget.
+        deadline = now + RETRY_BUDGET_SECONDS
+        while True:
+            remaining = self._cooldown_until - now
+            if self._cooldown_until > deadline:
+                raise RateLimited(remaining)
+            await asyncio.sleep(remaining)
+            now = time.monotonic()
+            if now >= self._cooldown_until:
+                return
+
     async def _post(self, query, variables):
         refreshed = False
         retried = False
@@ -219,11 +234,10 @@ class FFLogsService:
                 delay = retry_delay(response.headers.get("Retry-After"))
                 now = time.monotonic()
                 self._cooldown_until = max(self._cooldown_until, now + delay)
-                wait = self._cooldown_until - now
-                if retried or wait > 3:
-                    raise RateLimited(wait) from exc
+                if retried:
+                    raise RateLimited(self._cooldown_until - now) from exc
                 retried = True
-                await asyncio.sleep(wait)
+                await self._wait_for_retry(now)
 
     async def _restore_directory(self):
         if not self._snapshot:
@@ -401,8 +415,9 @@ class FFLogsService:
         if not fights:
             if raids.group_for(key) in raids.SIDE and self._directory_ok:
                 return "⚠️ FFLogs 暂未提供可确认的该副本排行。"
-            if self._cooldown_until > time.monotonic():
-                return f"⚠️ {RateLimited(self._cooldown_until - time.monotonic())}"
+            remaining = self._cooldown_until - time.monotonic()
+            if not self._directory_ok and remaining > 0:
+                return f"⚠️ {RateLimited(remaining)}"
             return "❌ 未识别副本，请用 /ff14 副本 查看目录。" + self._directory_notice()
         try:
             character, partial = await self._fetch_character(character_name, server_name, fights)
