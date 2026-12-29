@@ -48,16 +48,19 @@ def best_by_name(records):
     return best
 
 
-def header(character, server):
-    return f"📊 FFLogs 战绩 · {character} @ {server}"
+def _report(character, server, lines, partial):
+    title = f"📊 FFLogs 战绩 · {character} @ {server}"
+    if not lines:
+        status = "未取得有效记录" if partial else "暂无记录"
+        return f"{title} · {status}"
+    return "\n".join([title, *lines])
 
 
 def ultimate_report(character, server, fights, records, partial):
     """Keep median and kills paired with the actual winning row of each expansion."""
-    lines = [header(character, server), f"\n【{fights[0].name}】"]
     if not records:
-        lines.append("未取得有效记录" if partial else "暂无记录")
-        return "\n".join(lines)
+        return _report(character, server, [], partial)
+    lines = [f"\n【{fights[0].name}】"]
     best = max(records.values(), key=lambda row: row.sort_key)
     if best.percent is not None and len(fights) > 1:
         label = "已查最佳" if partial else "历史最佳"
@@ -70,47 +73,33 @@ def ultimate_report(character, server, fights, records, partial):
         lines.append(f"最佳分位：{result.score()}" if result.percent is not None else result.score())
         if details := result.details():
             lines.append(details)
-    return "\n".join(lines)
+    return _report(character, server, lines, partial)
 
 
-def detailed_report(character, server, fights, results, failed):
-    lines = [header(character, server)]
+def detailed_report(character, server, fights, results, partial):
+    lines = []
     for fight in sorted(fights, key=lambda f: f.encounter):
-        label = {"M12S-门": "M12S 门神", "M12S": "M12S 本体"}.get(fight.name, fight.name)
-        lines.append(f"\n【{label}】")
         row = results.get(fight.name)
         if row is None:
-            lines.append("查询未完成" if fight.key in failed else "暂无记录")
             continue
+        label = {"M12S-门": "M12S 门神", "M12S": "M12S 本体"}.get(fight.name, fight.name)
+        lines.append(f"\n【{label}】")
         lines.append(f"最佳分位：{row.score()}" if row.percent is not None else row.score())
         if details := row.details():
             lines.append(details)
-    return "\n".join(lines)
+    return _report(character, server, lines, partial)
 
 
-def summary(character, server, results, fights, *, collapse=False, failed=frozenset()):
-    lines = [header(character, server)]
-    groups = {group: [] for group in raids.GROUPS}
+def summary(character, server, results, fights, *, partial=False):
+    # Keep catalogue order and show a legacy ultimate only once across expansions.
+    groups = {group: {} for group in raids.GROUPS}
     for fight in fights:
-        groups.setdefault(fight.group, []).append(fight)
-    groups = {group: rows for group, rows in groups.items() if rows}
-    compact = collapse and len(groups) > 6 and any(g not in raids.GROUPS for g in groups)
-    hidden = set()
+        if fight.name in results:
+            groups.setdefault(fight.group, {})[fight.name] = results[fight.name]
+    lines = []
     for group, rows in groups.items():
-        names = list(dict.fromkeys(f.name for f in rows))
-        visible = [f"  {name.ljust(8)}: {results[name].score()}" for name in names if name in results]
-        if not visible:
-            missing = any(f.key in failed for f in rows)
-            if compact:
-                if not missing:
-                    hidden.update(f.zone for f in rows)
-                continue
-            label = f"{names[0]} · " if len(names) == 1 else ""
-            visible = ["  " + label + ("查询未完成" if missing else "暂无记录")]
+        if not rows:
+            continue
         lines.append(f"\n【{group}】")
-        lines.extend(visible)
-    if compact and len(lines) == 1:
-        lines.append("未取得有效记录" if failed else "暂无记录")
-    elif hidden:
-        lines.append(f"\nℹ️ 另有 {len(hidden)} 个分区暂无记录")
-    return "\n".join(lines)
+        lines.extend(f"  {name.ljust(8)}: {row.score()}" for name, row in rows.items())
+    return _report(character, server, lines, partial)

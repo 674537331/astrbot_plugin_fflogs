@@ -432,25 +432,21 @@ class FFLogsService:
             return message
         records = self._records(character, fights)
         results = rankings.best_by_name(records)
-        failed = set()
         for alias in {f.key for f in fights}:
             zone = character.get(alias)
-            if (partial or alias in character) and (
+            if alias in character and (
                 not isinstance(zone, dict) or not isinstance(zone.get("rankings"), list)
             ):
-                failed.add(alias)
-        partial = partial or bool(failed)
+                partial = True
+                break
         names = {f.name for f in fights}
         single = len(names) == 1
         if single and fights[0].is_ultimate:
             text = rankings.ultimate_report(character_name, server_name, fights, records, partial)
         elif single or names == {"M12S", "M12S-门"}:
-            text = rankings.detailed_report(character_name, server_name, fights, results, failed)
+            text = rankings.detailed_report(character_name, server_name, fights, results, partial)
         else:
-            dynamic = bool(key) and key not in raids.ALL_7 and not raids.group_for(key)
-            text = rankings.summary(
-                character_name, server_name, results, fights, collapse=dynamic, failed=failed
-            )
+            text = rankings.summary(character_name, server_name, results, fights, partial=partial)
         if partial:
             text += "\n⚠️ 部分副本接口失败，结果可能不完整。"
         if use_directory:
