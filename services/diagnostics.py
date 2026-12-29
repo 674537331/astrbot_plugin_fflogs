@@ -50,8 +50,30 @@ class Diagnostics:
     async def logs(self):
         if not all(config_text(self.config, k) for k in ("client_id", "client_secret")):
             return "未配置凭据"
-        result = await self.fflogs._post("{worldData{expansions{id}}}", {})
-        return "鉴权通过" if result["data"]["worldData"]["expansions"] else "鉴权异常"
+        result = await self.fflogs._post(
+            "{worldData{expansions{id}} rateLimitData{limitPerHour pointsSpentThisHour pointsResetIn}}",
+            {},
+        )
+        data = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(data, dict) or not (data.get("worldData") or {}).get("expansions"):
+            return "鉴权异常"
+        rate = data.get("rateLimitData")
+        if isinstance(rate, dict):
+            limit = rate.get("limitPerHour")
+            spent = rate.get("pointsSpentThisHour")
+            reset = rate.get("pointsResetIn")
+            if (
+                type(limit) in (int, float)
+                and type(spent) in (int, float)
+                and limit > 0
+                and spent >= 0
+            ):
+                remaining = max(0, int(limit - spent))
+                if type(reset) in (int, float) and reset > 0:
+                    mins = max(1, int((reset + 59) // 60))
+                    return f"鉴权通过（剩余点数 {remaining}/{int(limit)}，约 {mins} 分钟重置）"
+                return f"鉴权通过（剩余点数 {remaining}/{int(limit)}）"
+        return "鉴权通过"
 
     async def sources(self):
         async with self._lock:

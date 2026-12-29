@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -12,10 +13,14 @@ from .fflogs import FFLogsAPIError, RateLimited
 from .rankings import nonnegative
 
 CODE = re.compile(r"[A-Za-z0-9]{16}")
+QUOTA_BASIC = "rateLimitData { limitPerHour pointsSpentThisHour pointsResetIn }"
 QUOTA = """rateLimitData {
   limitPerHour pointsSpentThisHour pointsResetIn
   databaseLimitPerHour databasePointsSpentThisHour
 }"""
+MAX_CALLS = 8
+REPORT_CACHE_TTL = 120.0
+REPORT_CACHE_MAX = 32
 SHANGHAI = timezone(timedelta(hours=8))
 
 
@@ -83,14 +88,25 @@ def encode(data):
         result["输出截断"] = True
 
 
+def _has_db_quota_error(errors):
+    messages = " ".join(str(e.get("message")) for e in errors).casefold()
+    return "databaselimitperhour" in messages or "databasepointsspentthishour" in messages
+
+
 class Budget:
     """Serialize advanced tool calls per bot. Keep the last 5% for basic commands."""
 
     def __init__(self, service):
         self.service = service
         self.lock = asyncio.Lock()
+        self.pending = 0
         self.blocked_until = 0.0
         self.checked_until = 0.0
+        self.supports_db_quota = True
+        self._report_cache: OrderedDict[str, dict] = OrderedDict()
+
+    def quota_fields(self):
+        return QUOTA if self.supports_db_quota else QUOTA_BASIC
 
     def check(self):
         remaining = self.blocked_until - time.monotonic()
@@ -108,20 +124,67 @@ class Budget:
                 if spent >= limit * 0.95:
                     self.blocked_until = now + reset
 
+    def get_report_cache(self, code):
+        now = time.monotonic()
+        entry = self._report_cache.get(code)
+        if not entry or entry["expires_at"] <= now:
+            self._report_cache.pop(code, None)
+            return None
+        self._report_cache.move_to_end(code)
+        return entry
+
+    def put_report_cache(self, code, **updates):
+        now = time.monotonic()
+        for key in [k for k, v in self._report_cache.items() if v["expires_at"] <= now]:
+            del self._report_cache[key]
+        entry = self._report_cache.get(code) or {}
+        entry.update(updates)
+        entry["expires_at"] = now + REPORT_CACHE_TTL
+        self._report_cache[code] = entry
+        self._report_cache.move_to_end(code)
+        while len(self._report_cache) > REPORT_CACHE_MAX:
+            self._report_cache.popitem(last=False)
+
 
 class Request:
     def __init__(self, budget):
         self.budget = budget
         self.warnings = []
         self.calls = 0
+        self.best_incomplete = False
+
+    async def _post_with_quota_fallback(self, query, variables):
+        try:
+            payload = await self.budget.service._post(query, variables)
+        except httpx.HTTPStatusError as exc:
+            if (
+                exc.response.status_code == 400
+                and self.budget.supports_db_quota
+                and QUOTA in query
+            ):
+                try:
+                    body = exc.response.json()
+                except ValueError:
+                    body = {}
+                if _has_db_quota_error(rows(obj(body).get("errors"))):
+                    self.budget.supports_db_quota = False
+                    return await self.budget.service._post(
+                        query.replace(QUOTA, QUOTA_BASIC), variables
+                    )
+            raise
+        errors = rows(obj(payload).get("errors"))
+        if errors and self.budget.supports_db_quota and QUOTA in query and _has_db_quota_error(errors):
+            self.budget.supports_db_quota = False
+            return await self.budget.service._post(query.replace(QUOTA, QUOTA_BASIC), variables)
+        return payload
 
     async def fetch(self, query, variables, *, optional=False):
         try:
             self.budget.check()
-            if self.calls >= 6:
+            if self.calls >= MAX_CALLS:
                 raise LogError("达到单次查询上限。")
             self.calls += 1
-            payload = await self.budget.service._post(query, variables)
+            payload = await self._post_with_quota_fallback(query, variables)
             data = obj(obj(payload).get("data"))
             self.budget.update(obj(data.get("rateLimitData")))
             errors = rows(obj(payload).get("errors"))
@@ -151,7 +214,7 @@ class Request:
     async def preflight(self):
         self.budget.check()
         if time.monotonic() >= self.budget.checked_until:
-            await self.fetch("query Budget { " + QUOTA + " }", {})
+            await self.fetch("query Budget { " + self.budget.quota_fields() + " }", {})
             self.budget.check()
             if time.monotonic() >= self.budget.checked_until:
                 raise LogError("无法确认 FFLogs 剩余额度，暂不执行深入查询。")

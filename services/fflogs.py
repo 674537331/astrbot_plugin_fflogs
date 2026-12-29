@@ -49,7 +49,7 @@ JOB_MAP = {
     "Ninja": "忍者",
     "Samurai": "武士",
     "Reaper": "钐镰",
-    "Viper": "蛇镰",
+    "Viper": "蝰蛇",
     "Bard": "诗人",
     "Machinist": "机工",
     "Dancer": "舞者",

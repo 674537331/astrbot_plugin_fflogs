@@ -71,7 +71,6 @@ def select_actor(actors, player):
 
 
 def ranking_rows(report, actors):
-    data = obj(report.get("rankings")).get("data")
     details = obj(obj(obj(report.get("details")).get("data")).get("playerDetails"))
     by_guid = {}
     for group in details.values():
@@ -91,18 +90,28 @@ def ranking_rows(report, actors):
                    or (not name and job and a["job"] == job)]
         return matches[0] if len(matches) == 1 else None
 
-    for block in rows(data) or [obj(data)]:
-        for group in obj(block.get("roles")).values():
-            for rank in rows(obj(group).get("characters")):
-                key = resolve(rank)
-                pct = percentile(rank.get("rankPercent"))
-                amount = number(rank, "amount")
-                if rank.get("id_2") is not None or rank.get("class_2"):
-                    if rank.get("class") in HEALERS and rank.get("class_2") in HEALERS:
-                        pairs.append({"成员": [actor_name(actors, key), actor_name(actors, resolve(rank, "_2"))],
-                                      "合计rDPS": amount, "双奶分位": pct})
-                elif key:
-                    individual[key] = {"rDPS": amount, "rDPS分位": pct}
+    def collect(field, pct_key, amount_key=None, *, include_pairs=False):
+        data = obj(report.get(field)).get("data")
+        if data is None:
+            return
+        for block in rows(data) or [obj(data)]:
+            for group in obj(block.get("roles")).values():
+                for rank in rows(obj(group).get("characters")):
+                    key = resolve(rank)
+                    pct = percentile(rank.get("rankPercent"))
+                    amount = number(rank, "amount")
+                    if rank.get("id_2") is not None or rank.get("class_2"):
+                        if include_pairs and rank.get("class") in HEALERS and rank.get("class_2") in HEALERS:
+                            pairs.append({"成员": [actor_name(actors, key), actor_name(actors, resolve(rank, "_2"))],
+                                          "合计rDPS": amount, "双奶分位": pct})
+                    elif key:
+                        target = individual.setdefault(key, {})
+                        if amount_key:
+                            target[amount_key] = amount
+                        target[pct_key] = pct
+
+    collect("rankings", "rDPS分位", "rDPS", include_pairs=True)
+    collect("hpsRankings", "HPS分位")
     return individual, pairs
 
 
@@ -212,18 +221,21 @@ def death_rows(table, actors, start):
         if at is None:
             continue
         cause = entry.get("killingBlow") or entry.get("ability")
+        source = (label(obj(entry.get("source")).get("name") or entry.get("sourceName"))
+                  or actor_name(actors, entry.get("sourceID")))
         result.append({
             "编号": key, "角色": actor_name(actors, key) or label(entry.get("name")),
             "秒": round((at - start) / 1000, 3),
             "致死技": label(obj(cause).get("name") or cause) or label(entry.get("abilityName")),
-            "来源": label(obj(entry.get("source")).get("name") or entry.get("sourceName")),
+            "来源": source,
             "伤害": number(entry, "killingBlowAmount", "amount"),
+            "溢出": number(entry, "overkill"),
             "_time": at, "_events": rows(entry.get("events")),
         })
     return sorted(result, key=lambda d: d["_time"])
 
 
-def death_history(events, target, when, start):
+def death_history(events, target, when, start, actors=None):
     lines = []
     for event in events:
         at = number(event, "timestamp", "time")
@@ -235,12 +247,17 @@ def death_history(events, target, when, start):
         if kind not in ("damage", "heal", "absorbed", "absorb", "calculateddamage", "calculatedheal"):
             continue
         info = obj(event.get("targetResources"))
+        source = label(obj(event.get("source")).get("name") or event.get("sourceName"))
+        if not source and actors:
+            source = actor_name(actors, event.get("sourceID"))
         lines.append({"距死亡秒": round((at - when) / 1000, 3), "事件": kind,
                       "技能": ability(event), "数值": number(event, "amount"),
+                      "未减伤": number(event, "unmitigatedAmount"),
+                      "溢出": number(event, "overkill"),
                       "吸收": number(event, "absorbed"), "过量": number(event, "overheal"),
                       "生命": number(info, "hitPoints", "hp") if info else number(event, "hitPoints", "hp"),
                       "最大生命": number(info, "maxHitPoints", "maxHP"),
-                      "来源": label(obj(event.get("source")).get("name") or event.get("sourceName"))})
+                      "来源": source})
     return sorted(lines, key=lambda r: r["距死亡秒"])[-24:]
 
 
@@ -253,7 +270,9 @@ SKILLS = {
     7560: ("昏乱", "Addle", 90, "BlackMage Summoner RedMage Pictomancer"),
     188: ("野战治疗阵", "Sacred Soil", 30, "Scholar"),
     25868: ("疾风怒涛之计", "Expedient", 120, "Scholar"),
+    16538: ("异想的幻光", "Fey Illumination", 120, "Scholar"),
     24298: ("坚角清汁", "Kerachole", 30, "Sage"),
+    24310: ("整体论", "Holos", 120, "Sage"),
     24311: ("泛输血", "Panhaima", 120, "Sage"),
     16536: ("节制", "Temperance", 120, "WhiteMage"),
     3613: ("命运之轮", "Collective Unconscious", 60, "Astrologian"),
@@ -262,16 +281,63 @@ SKILLS = {
     7388: ("摆脱", "Shake It Off", 90, "Warrior"),
     16471: ("暗黑布道", "Dark Missionary", 90, "DarkKnight"),
     16160: ("光之心", "Heart of Light", 90, "Gunbreaker"),
+    7405: ("行吟", "Troubadour", 90, "Bard"),
+    16889: ("策动", "Tactician", 90, "Machinist"),
+    2887: ("武装解除", "Dismantle", 120, "Machinist"),
+    16012: ("防守之桑巴", "Shield Samba", 90, "Dancer"),
+    25857: ("抗死", "Magick Barrier", 120, "RedMage"),
+    34686: ("油性坦培拉涂层", "Tempera Grassa", 90, "Pictomancer"),
+    65: ("真言", "Mantra", 90, "Monk"),
     7436: ("连环计", "Chain Stratagem", 120, "Scholar"),
     16552: ("占卜", "Divination", 120, "Astrologian"),
     3557: ("战斗连祷", "Battle Litany", 120, "Dragoon"),
     7396: ("义结金兰", "Brotherhood", 120, "Monk"),
     118: ("战斗之声", "Battle Voice", 120, "Bard"),
-    16004: ("技巧舞步", "Technical Step", 120, "Dancer"),
+    25785: ("光明神的最终乐章", "Radiant Finale", 110, "Bard"),
+    16196: ("技巧舞步结束", "Quadruple Technical Finish", 120, "Dancer"),
     7520: ("鼓励", "Embolden", 120, "RedMage"),
-    24405: ("神秘纹", "Arcane Circle", 120, "Reaper"),
+    24405: ("神秘环", "Arcane Circle", 120, "Reaper"),
+    25801: ("灼热之光", "Searing Light", 120, "Summoner"),
+    34675: ("星空构想", "Starry Muse", 120, "Pictomancer"),
+    36957: ("介毒之术", "Dokumori", 120, "Ninja"),
+}
+# Legacy / alternate action IDs that share the same cooldown slot.
+SKILL_ALIASES = {
+    16004: 16196,  # Technical Finish (0-step) -> Quadruple Technical Finish
+    2248: 36957,   # Mug (pre-7.0 / synced) -> Dokumori
+}
+TRACKED_CAST_IDS = tuple(sorted((*SKILLS, *SKILL_ALIASES)))
+# FFLogs encodes FFXIV status IDs as 1_000_000 + in-game Status ID.
+FOOD_STATUS_ID = 1000048
+POTION_STATUS_ID = 1000049
+STATUS_SKILLS = {
+    FOOD_STATUS_ID: "食物", POTION_STATUS_ID: "爆发药",
+    1000102: 65, 1000141: 118, 1000299: 188, 1000317: 16538,
+    1000786: 3557, 1000849: 3613, 1000860: 2887, 1001176: 7385,
+    1001185: 7396, 1001193: 7535, 1001195: 7549, 1001203: 7560,
+    1001221: 7436, 1001239: 7520, 1001297: 7520, 1001362: 3540,
+    1001457: 7388, 1001822: 16196, 1001826: 16012, 1001839: 16160,
+    1001873: 16536, 1001875: 16538, 1001878: 16552, 1001894: 16471,
+    1001934: 7405, 1001951: 16889, 1002174: 7396, 1002599: 24405,
+    1002613: 24311, 1002618: 24298, 1002703: 25801, 1002707: 25857,
+    1002711: 25868, 1002712: 25868, 1002964: 25785, 1003003: 24310,
+    1003365: 24310, 1003685: 34675, 1003687: 34686, 1003849: 36957,
 }
 SKILL_NAMES = {name.lower(): k for k, values in SKILLS.items() for name in values[:2]}
+SKILL_NAMES.update({
+    "怒涛之计": 25868, "疾风之计": 25868, "desperate measures": 25868, "expedience": 25868,
+    "炽天的幻光": 16538, "seraphic illumination": 16538,
+    "整体盾": 24310, "holosakos": 24310,
+    "泛输血【效果】": 24311, "panhaimatinon": 24311,
+    "命运之轮【效果】": 3613, "wheel of fortune": 3613,
+    "武装": 7385, "arms up": 7385,
+    "圣光幕帘【效果】": 3540,
+    "义结金兰：攻击": 7396, "义结金兰：斗气": 7396, "meditative brotherhood": 7396,
+    "技巧舞步": 16196, "四色技巧舞步结束": 16196, "technical step": 16196, "technical finish": 16196,
+    "神秘纹": 24405,
+    "星空": 34675,
+    "夺取": 36957, "mug": 36957,
+})
 MEDICINE = ("medicated", "tincture", "gemdraught", "potion", "强化药", "宝药", "幻药", "药汤", "爆发药")
 FOOD = ("well fed", "进食", "食事")
 
@@ -280,6 +346,10 @@ def skill_id(row):
     code = number(row, "abilityGameID", "guid") or number(obj(row.get("ability")), "guid", "id")
     if code in SKILLS:
         return code
+    if code in SKILL_ALIASES:
+        return SKILL_ALIASES[code]
+    if code in STATUS_SKILLS:
+        return STATUS_SKILLS[code]
     name = ability(row).lower()
     if any(s in name for s in MEDICINE):
         return "爆发药"
@@ -296,17 +366,27 @@ def skill_stats(report, events, actors, selected, start, duration, complete):
             action = skill_id(item)
             count = number(item, "total", "uses", "count")
             if action and key and count is not None:
-                counts[key, action] = count
-    for event in events:
-        if event.get("type") != "cast":
-            continue
-        key = event.get("sourceID")
+                counts[key, action] = counts.get((key, action), 0) + count
+    for event in [*events, *rows(obj(report.get("pots")).get("data"))]:
+        kind = event.get("type")
         action = skill_id(event)
+        if kind == "cast":
+            key = event.get("sourceID")
+        elif kind == "applybuff" and action == "爆发药":
+            key = event.get("targetID") or event.get("sourceID")
+        else:
+            continue
         at = number(event, "timestamp")
         if (type(key) is int and key in actors and (not selected or selected == key)
                 and action and at is not None):
-            times.setdefault((key, action), []).append(round((at - start) / 1000, 2))
-    if selected and complete and events:
+            sec = round((at - start) / 1000, 2)
+            points = times.setdefault((key, action), [])
+            if action == "爆发药" and any(abs(sec - prev) <= 2.0 for prev in points):
+                continue
+            points.append(sec)
+    for points in times.values():
+        points.sort()
+    if selected and complete:
         for action, (_, _, _, jobs) in SKILLS.items():
             if actors[selected]["job"] in jobs.split():
                 counts.setdefault((selected, action), 0)
@@ -319,13 +399,19 @@ def skill_stats(report, events, actors, selected, start, duration, complete):
         out.append({"角色": actor_name(actors, key), "技能": name, "次数": uses,
                     "施放秒": times.get((key, action), [])[:20], "冷却秒": recast or None,
                     "理论上限": int((duration - 1) // (1000 * recast)) + 1 if recast else None})
-    buffs = []
-    for field in ("buffs", "debuffs"):
+    buffs, seen_buffs = [], set()
+    for field in ("buffs", "food", "debuffs"):
         for row in table_rows(report.get(field), "auras"):
             if not skill_id(row):
                 continue
             uptime = number(row, "totalUptime", "uptime")
-            buffs.append({"状态": ability(row), "应用次数": number(row, "totalUses", "uses"),
+            uses = number(row, "totalUses", "uses")
+            status_name = ability(row)
+            dedup = (status_name, uses, uptime)
+            if dedup in seen_buffs:
+                continue
+            seen_buffs.add(dedup)
+            buffs.append({"状态": status_name, "应用次数": uses,
                           "覆盖秒": uptime / 1000 if uptime is not None else None,
                           "覆盖率%": round(uptime * 100 / duration, 2)
                           if uptime is not None and uptime <= duration else None})

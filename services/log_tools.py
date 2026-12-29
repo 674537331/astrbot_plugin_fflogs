@@ -2,11 +2,11 @@
 
 import asyncio
 import re
+import time
 
 from . import directory, raids, rankings
 from .fflogs import JOB_MAP, OLD_DATA_CENTERS, RateLimited
 from .log_data import (
-    QUOTA,
     Budget,
     LogError,
     Request,
@@ -30,9 +30,15 @@ JOBS.update(dict(zip(
     "pld war drk gnb whm sch ast sge mnk drg nin sam rpr vpr brd mch dnc blm smn rdm pct".split(),
     JOB_MAP, strict=True,
 )))
-JOBS.update({"白魔法师": "WhiteMage", "占星术士": "Astrologian", "绝枪战士": "Gunbreaker",
-             "暗黑骑士": "DarkKnight", "吟游诗人": "Bard", "机工士": "Machinist",
-             "黑魔法师": "BlackMage", "召唤师": "Summoner", "赤魔法师": "RedMage"})
+JOBS.update({
+    "白魔法师": "WhiteMage", "占星术士": "Astrologian", "绝枪战士": "Gunbreaker",
+    "枪刃": "Gunbreaker", "暗黑骑士": "DarkKnight", "黑骑": "DarkKnight",
+    "龙骑士": "Dragoon", "钐镰客": "Reaper", "镰刀": "Reaper",
+    "蝰蛇": "Viper", "蝰蛇剑士": "Viper", "蛇镰": "Viper",
+    "吟游诗人": "Bard", "机工士": "Machinist", "黑魔法师": "BlackMage",
+    "召唤师": "Summoner", "赤魔法师": "RedMage", "绘灵法师": "Pictomancer",
+    "绘灵": "Pictomancer",
+})
 ROLES = {"治疗": "Healer", "奶妈": "Healer", "奶": "Healer", "healer": "Healer",
          "坦克": "Tank", "t": "Tank", "tank": "Tank", "dps": "DPS", "输出": "DPS"}
 TIME = {"": "", "today": "Today", "当前": "Today", "historical": "Historical", "历史": "Historical"}
@@ -40,6 +46,8 @@ RECENT = """recentReports(limit: 5, page: 1) {
   data { code startTime endTime zone { name } region { slug compactName name }
          archiveStatus { isAccessible isArchived } }
 }"""
+MAX_PENDING = 4
+LOCK_WAIT_SECONDS = 25.0
 
 
 def options(job, metric, timeframe):
@@ -74,7 +82,7 @@ async def character(req, name, server, fields, spec=None, *, optional=False):
         variables["job"] = spec
         extra = ", $job: String!"
     query = f"""query CharacterLogs($name: String!, $server: String!{extra}) {{
-      {QUOTA}
+      {req.budget.quota_fields()}
       characterData {{ character(name: $name, serverSlug: $server, serverRegion: "CN") {{
         hidden
         {fields}
@@ -101,9 +109,11 @@ def recent_reports(info):
         if not url or not chinese(report):
             continue
         status = obj(report.get("archiveStatus"))
+        archived = status.get("isArchived")
+        accessible = True if archived is False else status.get("isAccessible")
         reports.append({"战报": url, "分区": label(obj(report.get("zone")).get("name")),
                         "开始": timestamp(report.get("startTime")), "结束": timestamp(report.get("endTime")),
-                        "已归档": status.get("isArchived"), "可访问": status.get("isAccessible")})
+                        "已归档": archived, "可访问": accessible})
     return reports
 
 
@@ -173,6 +183,7 @@ async def best(req, name, server, fights, metric, spec, suffix):
         args = arguments(fight, metric, suffix)
         fields.append(f"r{i}: encounterRankings(encounterID: {fight.encounter}, "
                       f"includeOtherPlayers: true, {args})")
+    before = len(req.warnings)
     info = await character(req, name, server, "\n".join(fields), spec)
     candidates = []
     for i, fight in enumerate(fights):
@@ -192,6 +203,8 @@ async def best(req, name, server, fights, metric, spec, suffix):
     job = label(row.get("spec"))
     if not url:
         req.warnings.append("最高分记录没有可用的战报链接，未用其他场次替代。")
+    if len(req.warnings) > before:
+        req.best_incomplete = True
     return {**identity(fight), "指标": metric, "最佳分位": pct, "职业": JOB_MAP.get(job, job),
             "数值": number(row, "amount", metric[0] + "DPS") if metric in {"rdps", "ndps", "cdps"}
             else number(row, "amount"), "战报": url,
@@ -239,7 +252,7 @@ async def analyze(req, report="", fight="", mode="", player="", character_name="
             raise LogError("按角色定位时不可覆盖最佳战斗编号。")
         source = await search(req, character_name, server_name, duty, job, metric, "best")
         report = source.get("战报")
-        if not report or req.warnings:
+        if not report or req.best_incomplete:
             return {"定位": source, "提示": "无法确认完整最佳场次，未自动复盘。可指定战报继续。"}
     result = await analyze_report(req, report, fight, mode, player)
     if source:
@@ -256,10 +269,22 @@ class FFLogsTools:
         try:
             if not all(isinstance(v, str) and len(v) <= 1024 for v in kwargs.values()):
                 raise LogError("请使用简短的文本参数。")
-            if self.budget.lock.locked():
-                raise LogError("已有战绩查询正在执行，请稍后再试。")
-            async with self.budget.lock:
-                result = await asyncio.wait_for(operation(req, **kwargs), timeout=45)
+            if self.budget.pending >= MAX_PENDING:
+                raise LogError("当前排队查询过多，请稍后再试。")
+            self.budget.pending += 1
+            try:
+                deadline = time.monotonic() + 45.0
+                try:
+                    await asyncio.wait_for(self.budget.lock.acquire(), timeout=LOCK_WAIT_SECONDS)
+                except asyncio.TimeoutError as exc:
+                    raise LogError("排队等待超时，请稍后再试。") from exc
+                try:
+                    remaining = max(1.0, deadline - time.monotonic())
+                    result = await asyncio.wait_for(operation(req, **kwargs), timeout=remaining)
+                finally:
+                    self.budget.lock.release()
+            finally:
+                self.budget.pending -= 1
         except (LogError, RateLimited) as exc:
             result = {"错误": str(exc)}
         except asyncio.TimeoutError:

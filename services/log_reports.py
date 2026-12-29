@@ -4,7 +4,7 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 from . import log_tables as tables
-from .log_data import CODE, QUOTA, LogError, chinese, label, link, number, obj, rows, timestamp
+from .log_data import CODE, LogError, chinese, label, link, number, obj, rows, timestamp
 
 INFO = """region { slug compactName name } startTime
     archiveStatus { isArchived isAccessible }
@@ -23,20 +23,33 @@ SECTIONS = {
     "skills": {"casts": "Casts", "buffs": "Buffs", "debuffs": "Debuffs"},
     "progress": {},
 }
+CAST_FILTER = (
+    "type = 'cast' and ability.id in ("
+    + ",".join(str(action_id) for action_id in tables.TRACKED_CAST_IDS)
+    + ")"
+)
+DEBUFF_FILTER = "type in ('applydebuff','applydebuffstack')"
+FFLOGS_HOST = re.compile(r"(?:[a-z]{2,3}\.)?fflogs\.com")
+ANON_CODE = re.compile(r"a:[A-Za-z0-9]+")
 
 
 def parse_report(value, fight=""):
     value = value.strip()
+    if ANON_CODE.fullmatch(value):
+        raise LogError("暂不支持匿名战报，请提供公开的非匿名国服战报链接或 16 位战报代码。")
     if CODE.fullmatch(value):
         return value, fight_number(fight)
     try:
         parts = urlsplit(value)
     except ValueError as exc:
         raise LogError("战报链接格式错误。") from exc
+    host = parts.netloc.lower()
+    if parts.scheme == "https" and FFLOGS_HOST.fullmatch(host) and re.fullmatch(
+        r"/reports/a:[a-zA-Z0-9]+/?", parts.path
+    ):
+        raise LogError("暂不支持匿名战报链接，请提供公开的非匿名国服战报链接。")
     path = re.fullmatch(r"/reports/([a-zA-Z0-9]{16})/?", parts.path)
-    if not path or parts.scheme != "https" or parts.netloc.lower() not in {
-        "cn.fflogs.com", "www.fflogs.com", "fflogs.com",
-    }:
+    if not path or parts.scheme != "https" or not FFLOGS_HOST.fullmatch(host):
         raise LogError("请输入 FFLogs 国服战报链接或 16 位战报代码。")
     choices = [n for field in (parts.query, parts.fragment.lstrip("?"))
                for n in parse_qs(field, keep_blank_values=True).get("fight", [])]
@@ -55,7 +68,7 @@ def fight_number(value):
 
 async def get_report(req, code, fields, *, optional=False):
     query = f"""query SingleReport($code: String!) {{
-      {QUOTA}
+      {req.budget.quota_fields()}
       reportData {{ report(code: $code) {{ {fields} }} }}
     }}"""
     response = await req.fetch(query, {"code": code}, optional=optional)
@@ -118,28 +131,60 @@ def selection(mode, ids, selected):
     fields = []
     if mode in {"overview", "healing"}:
         fields.append(f"rankings(fightIDs: {ids}, playerMetric: rdps)")
+        if mode == "healing":
+            fields.append(f"hpsRankings: rankings(fightIDs: {ids}, playerMetric: hps)")
         fields.append(f"details: playerDetails(fightIDs: {ids})")
     for alias, kind in SECTIONS[mode].items():
         extra = ""
         if mode == "skills" and selected:
-            extra = f", {'targetID' if kind == 'Buffs' else 'sourceID'}: {selected}"
+            extra = f", sourceID: {selected}"
         if mode == "skills" and kind == "Debuffs":
             extra += ", hostilityType: Enemies"
         fields.append(f"{alias}: table(dataType: {kind}, fightIDs: {ids}{extra})")
+    if mode == "skills":
+        if selected:
+            fields.append(
+                f"food: table(dataType: Buffs, fightIDs: {ids}, "
+                f"targetID: {selected}, abilityID: {tables.FOOD_STATUS_ID})"
+            )
+        pot_target = f", targetID: {selected}" if selected else ""
+        fields.append(
+            f"pots: events(fightIDs: {ids}, dataType: Buffs, "
+            f"abilityID: {tables.POTION_STATUS_ID}, limit: 200{pot_target}) {{ data nextPageTimestamp }}"
+        )
     return "\n".join(fields)
 
 
-def event_field(alias, kind, fight, start, end, extra="", limit=500):
-    return (f"{alias}: events(fightIDs: [{fight}], dataType: {kind}, startTime: {start}, "
-            f"endTime: {end}, limit: {limit}, useAbilityIDs: false, includeResources: true{extra})"
-            " { data nextPageTimestamp }")
+def event_field(
+    alias, kind, fight, start, end, extra="", limit=5000, *,
+    include_resources=False, filter_expression="",
+):
+    parts = [
+        f"fightIDs: [{fight}]",
+        f"dataType: {kind}",
+        f"startTime: {start}",
+        f"endTime: {end}",
+        f"limit: {limit}",
+        "useAbilityIDs: false",
+    ]
+    if include_resources:
+        parts.append("includeResources: true")
+    if filter_expression:
+        parts.append(f'filterExpression: "{filter_expression}"')
+    return f"{alias}: events({', '.join(parts)}{extra}) {{ data nextPageTimestamp }}"
 
 
-async def events(req, code, fight, kind, extra="", pages=1):
+async def events(
+    req, code, fight, kind, extra="", pages=1, *,
+    limit=5000, include_resources=False, filter_expression="",
+):
     data = []
     start = fight["startTime"]
     for _ in range(pages):
-        fields = event_field("page", kind, fight["id"], start, fight["endTime"], extra)
+        fields = event_field(
+            "page", kind, fight["id"], start, fight["endTime"], extra, limit,
+            include_resources=include_resources, filter_expression=filter_expression,
+        )
         page = obj((await get_report(req, code, fields, optional=True)).get("page"))
         if not isinstance(page.get("data"), list):
             break
@@ -154,19 +199,48 @@ async def events(req, code, fight, kind, extra="", pages=1):
     return data, False
 
 
-async def review_death(req, code, fight, deaths, selected):
+async def sample_healer_mp(req, code, fight, missing):
+    if len(missing) == 1:
+        samples, _ = await events(
+            req, code, fight, "DamageTaken", f", targetID: {missing[0]}", include_resources=True
+        )
+        return samples
+    targets = missing[:2]
+    fields = "\n".join(
+        event_field(
+            f"mp{i}", "DamageTaken", fight["id"], fight["startTime"], fight["endTime"],
+            f", targetID: {actor_id}", 2500, include_resources=True,
+        )
+        for i, actor_id in enumerate(targets)
+    )
+    data = await get_report(req, code, fields, optional=True)
+    samples = []
+    incomplete = False
+    for i in range(len(targets)):
+        page = obj(data.get(f"mp{i}"))
+        if not isinstance(page.get("data"), list) or page.get("nextPageTimestamp"):
+            incomplete = True
+        samples.extend(rows(page.get("data")))
+    if incomplete:
+        req.warnings.append("DamageTaken 事件不完整，次数只代表已读取部分。")
+    return samples
+
+
+async def review_death(req, code, fight, deaths, selected, actors):
     relevant = [d for d in deaths if not selected or d["编号"] == selected]
     if not relevant:
         return {"说明": "死亡表没有返回该范围的死亡记录。"}
     first = relevant[0]
     when, target = first["_time"], first["编号"]
-    history = tables.death_history(first["_events"], target, when, fight["startTime"])
+    history = tables.death_history(first["_events"], target, when, fight["startTime"], actors)
     if not history and target:
         # Inspect the first selected death only. No full fight event scans.
         begin = max(fight["startTime"], when - 8000)
         args = f", targetID: {target}"
-        fields = "\n".join(event_field(alias, kind, fight["id"], begin, when + 1, args, 100)
-                           for alias, kind in (("hurt", "DamageTaken"), ("care", "Healing")))
+        fields = "\n".join(
+            event_field(alias, kind, fight["id"], begin, when + 1, args, 100, include_resources=True)
+            for alias, kind in (("hurt", "DamageTaken"), ("care", "Healing"))
+        )
         data = await get_report(req, code, fields, optional=True)
         timeline = []
         for key in ("hurt", "care"):
@@ -174,7 +248,7 @@ async def review_death(req, code, fight, deaths, selected):
             if page.get("nextPageTimestamp") or not isinstance(page.get("data"), list):
                 req.warnings.append("死前明细不完整，不能据此推断无人治疗。")
             timeline.extend(rows(page.get("data")))
-        history = tables.death_history(timeline, target, when, fight["startTime"])
+        history = tables.death_history(timeline, target, when, fight["startTime"], actors)
     return {"复盘对象": first["角色"], "死亡秒": first["秒"], "死前8秒": history,
             "说明": "仅复盘所选范围首次死亡，最多显示末 24 条。缺失血量或治疗不代表为零。"
                   "首死和最后一击不能单独证明团灭原因。"}
@@ -185,17 +259,34 @@ async def analyze_report(req, report, fight="", mode="", player=""):
     mode = mode.strip().lower() or "overview"
     if mode not in SECTIONS:
         raise LogError("mode 仅支持 overview、progress、deaths、healing、skills。")
-    meta = await get_report(req, code, INFO)
-    status = obj(meta.get("archiveStatus"))
-    if status.get("isArchived") and status.get("isAccessible") is not True:
-        raise LogError("此战报已归档，当前公开接口不可读取。")
-    if status.get("isAccessible") is False:
-        raise LogError("当前凭据无法访问此战报。")
-    if not chinese(meta):
-        raise LogError("仅支持可确认属于国服的战报。")
+    cached = req.budget.get_report_cache(code)
+    meta = cached.get("meta") if cached else None
+    if meta is None:
+        meta = await get_report(req, code, INFO)
+        status = obj(meta.get("archiveStatus"))
+        # Client credentials (/api/v2/client) may report isAccessible=false even for live public logs.
+        if status.get("isArchived") and status.get("isAccessible") is not True:
+            raise LogError("此战报已归档，当前公开接口不可读取。")
+        if not chinese(meta):
+            raise LogError("仅支持可确认属于国服的战报。")
+        req.budget.put_report_cache(code, meta=meta)
     await req.preflight()
-    info = await get_report(req, code, FIGHTS + (PLAYERS if mode != "progress" else ""))
-    fights, chosen = select_fights(info, wanted)
+    need_players = mode != "progress"
+    cached = req.budget.get_report_cache(code)
+    info = cached.get("info") if cached and (not need_players or cached.get("has_players")) else None
+    from_cache = info is not None
+    if info is None:
+        info = await get_report(req, code, FIGHTS + (PLAYERS if need_players else ""))
+        req.budget.put_report_cache(code, info=info, has_players=need_players)
+    try:
+        fights, chosen = select_fights(info, wanted)
+    except LogError:
+        if not from_cache or type(wanted) is not int:
+            raise
+        # A live report may have uploaded a newer fight after caching.
+        info = await get_report(req, code, FIGHTS + (PLAYERS if need_players else ""))
+        req.budget.put_report_cache(code, info=info, has_players=need_players)
+        fights, chosen = select_fights(info, wanted)
     phases = {(group.get("encounterID"), phase.get("id")): label(phase.get("name"))
               for group in rows(info.get("phases")) for phase in rows(group.get("phases"))}
     result = {"战报开始": timestamp(meta.get("startTime")), "战报": link(code), "模式": mode}
@@ -225,7 +316,9 @@ async def analyze_report(req, report, fight="", mode="", player=""):
             req.warnings.append(f"{kind} 表不可用。")
     if mode == "skills":
         extra = f", sourceID: {selected}" if selected else ""
-        casts, complete = await events(req, code, chosen, "Casts", extra, pages=2)
+        casts, complete = await events(
+            req, code, chosen, "Casts", extra, pages=2, filter_expression=CAST_FILTER
+        )
         result.update(tables.skill_stats(data, casts, actors, selected, start, duration, complete))
         return result
 
@@ -234,19 +327,20 @@ async def analyze_report(req, report, fight="", mode="", player=""):
     if len(deaths) > 30:
         req.warnings.append("死亡列表仅展示前 30 次。")
     if mode == "deaths":
-        result.update(await review_death(req, code, chosen, deaths, selected))
+        result.update(await review_death(req, code, chosen, deaths, selected, actors))
         return result
     counts, aggregate = tables.penalties(data, actors)
     mp = tables.resources(data.get("resources"), actors)
     if mode == "overview" and aggregate:
-        debuffs, complete = await events(req, code, chosen, "Debuffs")
+        debuffs, _ = await events(req, code, chosen, "Debuffs", filter_expression=DEBUFF_FILTER)
         observed = tables.applications({"data": debuffs}, actors)
         for key, effects in observed.items():
             for effect, count in effects.items():
                 counts.setdefault(key, {}).setdefault(effect, count)
         result["未归属减益汇总"] = aggregate
-    if mode == "healing" and any(a["job"] in tables.HEALERS and k not in mp for k, a in actors.items()):
-        samples, _ = await events(req, code, chosen, "DamageTaken")
+    missing_healers = [k for k, a in actors.items() if a["job"] in tables.HEALERS and k not in mp]
+    if mode == "healing" and missing_healers:
+        samples = await sample_healer_mp(req, code, chosen, missing_healers)
         for k, values in tables.mp_samples({"data": samples}, actors).items():
             mp.setdefault(k, values)
         req.warnings.append("MP 仅反映可用资源表或受击采样，不代表全程蓝量。")

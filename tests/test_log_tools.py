@@ -129,3 +129,67 @@ class TestLogTools(unittest.TestCase):
     def test_bounded_json(self):
         data = encode({"战绩": [{"角色": "测试" * 80}] * 500})
         assert len(data) <= 14000 and json.loads(data)["输出截断"]
+
+    def test_db_quota_schema_fallback_http200_and_http400(self):
+        import httpx
+
+        err_body = {"errors": [{"message": 'Cannot query field "databaseLimitPerHour" on type "RateLimitData".'}]}
+        basic_quota = {"data": {"rateLimitData": {"limitPerHour": 3600, "pointsSpentThisHour": 10, "pointsResetIn": 300}}}
+        self.svc._post.side_effect = [err_body, basic_quota, response({"r0": zone(88)})]
+        data = self.query()
+        assert data["战绩"][0]["最佳分位"] == 88
+        assert not self.tools.budget.supports_db_quota
+        assert "databaseLimitPerHour" not in self.svc._post.await_args.args[0]
+
+        # Also verify HTTP 400 GraphQL validation error falls back cleanly.
+        self.tools = log_tools.FFLogsTools(self.svc)
+        req = httpx.Request("POST", "https://cn.fflogs.com/api/v2/client")
+        resp = httpx.Response(400, json=err_body, request=req)
+        self.svc._post.reset_mock()
+        self.svc._post.side_effect = [
+            httpx.HTTPStatusError("bad request", request=req, response=resp),
+            basic_quota,
+            response({"r0": zone(92)}),
+        ]
+        data = self.query()
+        assert data["战绩"][0]["最佳分位"] == 92 and not self.tools.budget.supports_db_quota
+
+    def test_parallel_queries_queue_and_succeed(self):
+        async def slow_post(query, variables):
+            await asyncio.sleep(0.02)
+            if "query Budget" in query:
+                return quota()
+            return response({"r0": zone(91 if variables["name"] == "甲" else 84)})
+
+        self.svc._post.side_effect = slow_post
+
+        async def run():
+            a, b = await asyncio.gather(
+                self.tools.run(log_tools.search, character_name="甲", server_name="白银乡", duty="M1S"),
+                self.tools.run(log_tools.search, character_name="乙", server_name="白银乡", duty="M1S"),
+            )
+            return json.loads(a), json.loads(b)
+
+        first, second = asyncio.run(run())
+        assert first["战绩"][0]["最佳分位"] == 91
+        assert second["战绩"][0]["最佳分位"] == 84
+
+    def test_cn_job_aliases_and_viper_name(self):
+        from services.fflogs import JOB_MAP
+
+        assert JOB_MAP["Viper"] == "蝰蛇"
+        for alias, expected in (
+            ("蝰蛇", "Viper"), ("蝰蛇剑士", "Viper"), ("蛇镰", "Viper"),
+            ("绘灵法师", "Pictomancer"), ("龙骑士", "Dragoon"),
+            ("钐镰客", "Reaper"), ("黑骑", "DarkKnight"), ("枪刃", "Gunbreaker"),
+        ):
+            _, spec, _ = log_tools.options(alias, "", "")
+            assert spec == expected
+
+    def test_recent_non_archived_client_auth_is_accessible(self):
+        sample = {"region": {"slug": "cn"}, "code": "123456789abcdefg", "startTime": 1700000000000,
+                  "zone": {"name": "零式"}, "archiveStatus": {"isArchived": False, "isAccessible": False}}
+        self.svc._post.side_effect = [quota(), response({"recentReports": {"data": [sample]}})]
+        data = self.query(mode="recent")["近期战报"]
+        assert len(data) == 1 and data[0]["已归档"] is False and data[0]["可访问"] is True
+

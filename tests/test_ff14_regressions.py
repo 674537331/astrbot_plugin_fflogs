@@ -393,6 +393,16 @@ def test_diagnostic_has_short_cache_and_no_exception_text(tmp_path):
 
     asyncio.run(run())
 
+    fflogs = FFLogsService({"client_id": "id", "client_secret": "sec"})
+    fflogs._post = AsyncMock(side_effect=[
+        {"data": {"worldData": {"expansions": [{"id": 7}]},
+                  "rateLimitData": {"limitPerHour": 3600, "pointsSpentThisHour": 120.5, "pointsResetIn": 601}}},
+        {"data": {"worldData": {"expansions": [{"id": 7}]}}},
+    ])
+    diag = Diagnostics({"client_id": "id", "client_secret": "sec"}, fflogs)
+    assert asyncio.run(diag.logs()) == "鉴权通过（剩余点数 3479/3600，约 11 分钟重置）"
+    assert asyncio.run(diag.logs()) == "鉴权通过"
+
 
 def test_no_phantom_quest_page_when_next_is_json_null(tmp_path):
     api = WikiService({}, tmp_path).xivapi

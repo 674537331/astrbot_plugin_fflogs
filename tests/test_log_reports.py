@@ -94,6 +94,7 @@ class TestReports(unittest.TestCase):
 
     def test_explicit_invalid_fight_and_missing_actor_do_not_switch_targets(self):
         for args in ({"fight": "99"}, {"player": "丙"}):
+            self.tools = log_tools.FFLogsTools(self.service)
             result = self.ask(report(META), report(FIGHTS), **args)
             assert "错误" in result and self.service._post.await_count == 2
 
@@ -116,30 +117,57 @@ class TestReports(unittest.TestCase):
             {"targetID": 2, "type": "applydebuff", "ability": {"name": "Vulnerability Up"}},
             {"targetID": 2, "type": "removedebuff", "ability": {"name": "Vulnerability Up"}},
         ]}}))
+        q = self.service._post.await_args.args[0]
+        assert "applydebuff" in q and "limit: 5000" in q and "includeResources" not in q
         assert result["队员"][1]["减益次数"] == {"易伤": 1}
         assert "减益次数" not in result["队员"][0]
 
-    def test_mp_is_not_assumed(self):
-        data = dict(TABLES, resources={"data": {"entries": [
+    def test_mp_is_not_assumed_and_healing_includes_hps_rank(self):
+        hps_ranks = {"data": [{"roles": {"healers": {"characters": [
+            {"id": 22, "rankPercent": 93.4, "amount": 18000, "class": "Scholar"},
+        ]}}}]}
+        data = dict(TABLES, hpsRankings=hps_ranks, resources={"data": {"entries": [
             {"id": 1, "resourceType": "MP", "min": 0, "end": 500},
             {"id": 2, "resourceType": "Rage", "min": 20},
         ]}})
         result = self.ask(report(META), report(FIGHTS), report(data), report({"page": {
             "data": [{"targetID": 2, "targetResources": {"mp": 150}}], "nextPageTimestamp": 10000,
         }}), mode="healing")
+        table_q = self.service._post.await_args_list[2].args[0]
+        sample_q = self.service._post.await_args_list[3].args[0]
+        assert "hpsRankings: rankings(fightIDs: [4], playerMetric: hps)" in table_q
+        assert "targetID: 2" in sample_q and "includeResources: true" in sample_q
+        assert result["队员"][0]["HPS分位"] == 93.4
         assert result["队员"][0]["最低MP"] == 0 and "最低MP" not in result["队员"][1]
         assert result["队员"][1]["受击采样最低MP"] == 150 and result["警告"]
 
-    def test_death_embedded_events_skip_fallback(self):
-        death = dict(DEATH, events=[
+    def test_two_missing_healers_sample_mp_in_single_query(self):
+        data = dict(TABLES, resources={"data": {"entries": []}})
+        result = self.ask(report(META), report(FIGHTS), report(data), report({
+            "mp0": {"data": [{"targetID": 1, "targetResources": {"mp": 2400}}]},
+            "mp1": {"data": [{"targetID": 2, "targetResources": {"mp": 3100}}]},
+        }), mode="healing")
+        sample_q = self.service._post.await_args.args[0]
+        assert "mp0:" in sample_q and "targetID: 1" in sample_q
+        assert "mp1:" in sample_q and "targetID: 2" in sample_q
+        assert result["队员"][0]["受击采样最低MP"] == 2400
+        assert result["队员"][1]["受击采样最低MP"] == 3100
+
+    def test_death_embedded_events_resolve_actor_and_damage_fields(self):
+        death = dict(DEATH, overkill=4500, events=[
             {"timestamp": 10200, "type": "heal", "amount": 2},
-            {"timestamp": 4000, "type": "heal", "amount": 2000, "targetResources": {"hitPoints": 10}},
+            {"timestamp": 4000, "type": "heal", "amount": 2000, "sourceID": 2,
+             "targetResources": {"hitPoints": 10}},
+            {"timestamp": 9500, "type": "damage", "amount": 95000, "unmitigatedAmount": 120000,
+             "overkill": 4500, "targetID": 1, "ability": {"name": "全屏"}},
             {"timestamp": 3000, "type": "damage", "amount": 3000, "targetID": 2},
         ])
         result = self.ask(report(META), report(FIGHTS), report({"deaths": {"data": {"entries": [death]}}}),
                           mode="deaths", player="甲")
-        assert len(result["死前8秒"]) == 1 and result["死前8秒"][0]["生命"] == 10
-        assert result["死亡"][0]["致死技"] == "全屏" and result["死亡"][0]["秒"] == 8.1
+        assert len(result["死前8秒"]) == 2
+        assert result["死前8秒"][0]["生命"] == 10 and result["死前8秒"][0]["来源"] == "乙"
+        assert result["死前8秒"][1]["未减伤"] == 120000 and result["死前8秒"][1]["溢出"] == 4500
+        assert result["死亡"][0]["致死技"] == "全屏" and result["死亡"][0]["溢出"] == 4500
         assert self.service._post.await_count == 3
 
     def test_death_fallback_is_limited_to_player_and_window(self):
@@ -149,21 +177,71 @@ class TestReports(unittest.TestCase):
         }), mode="deaths")
         q = self.service._post.await_args.args[0]
         assert q.count("targetID: 1") == 2 and "startTime: 2100" in q and "endTime: 10101" in q
+        assert "includeResources: true" in q
         assert result["死前8秒"][0]["数值"] == 600
 
-    def test_skill_pages_alignment_food_and_recast(self):
-        data = {"casts": {"data": []}, "buffs": {"data": {"auras": [
-            {"name": "Well Fed", "totalUptime": 30000}]}}, "debuffs": {"data": []}}
+    def test_skill_pages_alignment_food_pots_statuses_and_recast(self):
+        data = {
+            "casts": {"data": []},
+            "buffs": {"data": {"auras": [
+                {"name": "怒涛之计", "guid": 1002711, "totalUptime": 15000, "totalUses": 1},
+            ]}},
+            "food": {"data": {"auras": [{"name": "Well Fed", "guid": 1000048, "totalUptime": 30000}]}},
+            "debuffs": {"data": []},
+            "pots": {"data": [{"type": "applybuff", "targetID": 1, "abilityGameID": 1000049, "timestamp": 5000}]},
+        }
         cast = {"type": "cast", "sourceID": 1, "abilityGameID": 188, "timestamp": 2100}
         result = self.ask(report(META), report(FIGHTS), report(data),
                           report({"page": {"data": [cast], "nextPageTimestamp": 30000}}),
                           report({"page": {"data": [dict(cast, timestamp=33000)]}}),
                           mode="skills", player="甲")
-        q = self.service._post.await_args.args[0]
-        assert "sourceID: 1" in q and "startTime: 30000" in q
+        table_q = self.service._post.await_args_list[2].args[0]
+        cast_q = self.service._post.await_args_list[4].args[0]
+        assert "buffs: table(dataType: Buffs, fightIDs: [4], sourceID: 1)" in table_q
+        assert "food: table(dataType: Buffs, fightIDs: [4], targetID: 1, abilityID: 1000048)" in table_q
+        assert "abilityID: 1000049" in table_q
+        assert "filterExpression:" in cast_q and "includeResources" not in cast_q
+        assert "sourceID: 1" in cast_q and "startTime: 30000" in cast_q
         skill = next(item for item in result["关键技能"] if item["技能"] == "野战治疗阵")
         assert skill["施放秒"] == [0.1, 31] and skill["理论上限"] == skill["次数"] == 2
-        assert result["状态汇总"][0]["覆盖率%"] == 50
+        pot = next(item for item in result["关键技能"] if item["技能"] == "爆发药")
+        assert pot["次数"] == 1 and pot["施放秒"] == [3.0]
+        statuses = {item["状态"]: item["覆盖率%"] for item in result["状态汇总"]}
+        assert statuses["Well Fed"] == 50 and statuses["怒涛之计"] == 25
+
+    def test_skill_zero_counts_reported_when_filtered_casts_empty(self):
+        data = {"casts": {"data": []}, "buffs": {"data": []}, "debuffs": {"data": []}}
+        result = self.ask(report(META), report(FIGHTS), report(data),
+                          report({"page": {"data": []}}), mode="skills", player="甲")
+        names = {item["技能"]: item["次数"] for item in result["关键技能"]}
+        assert names["野战治疗阵"] == 0 and names["连环计"] == 0 and names["异想的幻光"] == 0
+
+    def test_non_archived_client_auth_report_not_blocked(self):
+        client_meta = dict(META, archiveStatus={"isArchived": False, "isAccessible": False})
+        result = self.ask(report(client_meta), report(FIGHTS), report(TABLES))
+        assert "错误" not in result and result["场次"] == 4
+
+    def test_anonymous_url_rejected_and_regional_subdomain_accepted(self):
+        for anon in ("https://cn.fflogs.com/reports/a:abc1234567890def", "a:abc1234567890def"):
+            with self.assertRaises(LogError) as ctx:
+                parse_report(anon)
+            assert "匿名" in str(ctx.exception)
+        assert parse_report("https://ja.fflogs.com/reports/" + CODE + "?fight=4") == (CODE, 4)
+
+    def test_report_metadata_short_cache_and_upgrade(self):
+        first = self.ask(report(META), report(FIGHTS), mode="progress")
+        assert len(first["进度"]) == 1 and self.service._post.await_count == 2
+        # Overview needs masterData, so cache upgrades FIGHTS+PLAYERS but skips INFO.
+        second = self.ask(report(FIGHTS), report(TABLES), mode="overview")
+        assert second["场次"] == 4 and self.service._post.await_count == 2
+        # Subsequent deaths query reuses both META and FIGHTS+PLAYERS, fetching only deaths table.
+        third = self.ask(report({"deaths": {"data": {"entries": []}}}), mode="deaths")
+        assert third["场次"] == 4 and self.service._post.await_count == 1
+        # Explicit unknown fight refreshes live fight list once.
+        updated = dict(FIGHTS, fights=[*FIGHTS["fights"], dict(FIGHT, id=9, startTime=90000, endTime=120000)])
+        fourth = self.ask(report(updated), report({"deaths": {"data": {"entries": []}}}),
+                          mode="deaths", fight="9")
+        assert fourth["场次"] == 9 and self.service._post.await_count == 2
 
     def test_missing_detail_preserves_metadata(self):
         result = self.ask(report(META), report(FIGHTS), TimeoutError(), fight="last")
@@ -175,3 +253,26 @@ class TestReports(unittest.TestCase):
             "r0": {"ranks": [rank]}}}}}, report(META), report(FIGHTS), report(TABLES),
             character_name="甲", server_name="白银乡", report="", duty="M1S")
         assert result["定位"]["最佳分位"] == 80 and result["场次"] == 4
+
+    def test_best_report_bridge_ignores_directory_notice_but_stops_on_incomplete_ranks(self):
+        rank = {"rankPercent": 88, "report": {"code": CODE, "fightID": 4}}
+        self.service._load_directory = AsyncMock()
+        self.service._directory_ok = False
+        # Directory fallback notice should NOT block auto-bridging when best() succeeds.
+        result = self.ask(
+            {"data": {"rateLimitData": RATE}},
+            {"data": {"characterData": {"character": {"r0": {"ranks": [rank]}}}}},
+            report(META), report(FIGHTS), report(TABLES),
+            character_name="甲", server_name="白银乡", report="", duty="73/104",
+        )
+        assert result["场次"] == 4 and result["定位"]["最佳分位"] == 88
+        assert any("目录" in w for w in result["警告"])
+        # Partial failure during best() itself MUST still stop auto-bridging.
+        self.tools = log_tools.FFLogsTools(self.service)
+        stopped = self.ask(
+            {"data": {"rateLimitData": RATE}},
+            {"data": {"characterData": {"character": {"r0": {"ranks": [rank]}, "r1": None}}}},
+            character_name="甲", server_name="白银乡", report="", duty="绝龙诗",
+        )
+        assert "提示" in stopped and "场次" not in stopped
+
