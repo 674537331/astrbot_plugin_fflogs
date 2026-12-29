@@ -79,11 +79,36 @@
 
 | 功能 | 开关 | 说明 |
 | --- | --- | --- |
-| 副本目录、战绩命令和 `search_fflogs` | `feature_switches.logs` | 模型工具的可选参数 `duty` 与战绩命令使用相同的副本名或分组 |
+| 副本目录、战绩命令、`search_fflogs` 和 `analyze_fflogs` | `feature_switches.logs` | 模型工具的可选参数 `duty` 与战绩命令使用相同的副本名或分组 |
 | 资料命令 | `feature_switches.wiki` | 控制 `/ff14 wiki` |
 | `search_ff14_wiki` | `feature_switches.wiki_llm_tool` | 独立控制模型的资料查询，可用 `limit` 指定 1～5 个候选 |
 
-两个模型工具都直接把查询结果返回给模型。`calendar_sections`、`daily_items` 和 `weekly_items` 控制日历内容，`event_categories` 控制活动类别。
+模型工具只向模型返回结果。`calendar_sections`、`daily_items` 和 `weekly_items` 控制日历内容，`event_categories` 控制活动类别。
+
+### 用自然语言查战绩和复盘
+
+允许模型使用 `search_fflogs` 和 `analyze_fflogs` 后，可以直接在聊天中提问。模型工具返回结构化 JSON，由模型整理成回答。命令仍使用简表。模型服务会收到所查询的公开角色和战斗数据，请按需启用。
+
+| 例子 | 工具与参数 |
+| --- | --- |
+| 查白银乡某角色绝神兵的学者输出和治疗分位 | `search_fflogs`，`duty="绝神兵", job="学者", metric="rdps,hps"` |
+| 绝龙诗双奶合计最高分那场的奶搭是谁 | `search_fflogs`，`mode="best", duty="绝龙诗", metric="healercombinedrdps"` |
+| 最近打了哪些本 | `search_fflogs`，`mode="recent"` 只列最近五份中的国服战报，不自动逐份分析 |
+| 这份战报灭了几次，最远打到哪 | `analyze_fflogs`，`mode="progress"` 按首领和难度分别汇总，链接带场次时只统计对应首领和难度 |
+| 帮我看这场的输出、死亡、易伤和伤害降低 | `analyze_fflogs`，`mode="overview"` |
+| 这把谁先倒的，死前有没有吃到治疗 | `analyze_fflogs`，`mode="deaths"`，可用 `player` 指定队员 |
+| 看两位治疗的过量、护盾和蓝量 | `analyze_fflogs`，`mode="healing"` |
+| 看学者土阵、连环计和爆发药时间 | `analyze_fflogs`，`mode="skills"`，建议给出 `player` 缩小范围 |
+
+**角色查询**需要 `character_name` 和国服 `server_name`。默认 `mode="summary"`，`duty` 与战绩命令相同。可用 `job` 传职业或治疗、坦克、输出。默认指标为 `rdps`，可传 `ndps`、`cdps`、`hps`、`healercombinedrdps`、`healercombinedndps`、`healercombinedcdps`、`healercombinedbossrdps` 等，至多五个，用英文逗号分隔。每批至多 24 个分区与指标组合，单次至多 96 个组合。可选 `timeframe="Historical"` 或 `"Today"` 指定当时或当前分位。同一场可能同时出现在不同指标中，通关次数不能相加。最佳数值、最快用时和最高分位可能来自不同场次。
+
+**单场分析**接受 `report` 战报链接或 16 位战报代码。支持 `?fight=4`、`#fight=last` 或显式 `fight` 参数。除进度模式外，未指定编号默认最后一场首领战。也可省略战报，提供角色、服务器、单个副本和可选职业与指标，定位最高分位后再复盘。最佳场次仅支持单个指标，M12S 请区分门神和本体。只查询国服可访问战报，未开放排行榜、角色链接、角色 ID 或批量跨战报分析。
+
+**数据范围与提示**
+
+- 战报表格字段随副本和上传数据而异。双奶分位只使用 FFLogs 提供的组合排名。死亡表没有明细时，限查所选范围首次死亡前 8 秒。只展示最后 24 条，缺失治疗、血量或分位不能按零处理。归档或私有内容不可读时不继续取表。
+- MP 优先读资源表，缺少时标明受击采样。技能和团辅查看常用技能、时间点及可用的状态覆盖信息。理论次数按持续时间与基础冷却估算，未考虑转场、留技能与等级同步。缺数据、未记录药品、单次死亡或技能次数不能用来直接判责。不逐个 AOE 还原伤害结算。
+- 模型工具共享额度检查，同一实例一次处理一个深入请求，限时 45 秒。应用或数据库点数使用达到 95% 后暂停后续深入查询，给普通命令预留空间。检查按接口返回值进行，无法保证在途请求的实际点数。每次最多 6 次分析请求（目录刷新及已有的鉴权和重试另计）。事件分页受限，数据不完整时返回警告。工具结果最多 14000 字符，过长时按行裁剪并标记。
 
 ### 提醒和权限
 

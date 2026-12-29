@@ -1,0 +1,335 @@
+"""Project FFLogs JSON tables onto explicit report-local actor IDs and safe fields."""
+
+from collections import Counter
+
+from .fflogs import JOB_MAP
+from .log_data import LogError, label, number, obj, rows
+from .rankings import percentile
+
+HEALERS = {"WhiteMage", "Scholar", "Astrologian", "Sage", "白魔", "学者", "占星", "贤者"}
+PENALTIES = {
+    "伤害降低": ("伤害降低", "damage down"),
+    "易伤": ("受伤加重", "易伤", "vulnerability up"),
+    "衰弱": ("衰弱", "weakness"),
+    "濒死": ("濒死", "brink of death"),
+}
+
+
+def table_rows(value, *keys):
+    data = obj(value).get("data", value)
+    if isinstance(data, list):
+        return rows(data)
+    for key in (*keys, "entries"):
+        if isinstance(obj(data).get(key), list):
+            return rows(data[key])
+    return []
+
+
+def ability(event):
+    value = event.get("ability") or event.get("killingBlow") or event.get("abilityName")
+    return label(obj(value).get("name") or value) or label(event.get("name"))
+
+
+def actor_name(actors, actor_id):
+    return actors.get(actor_id, {}).get("name", "") if type(actor_id) is int else ""
+
+
+def identify(actors, row, *, target=False):
+    # Report rankings use global character IDs, distinct from combat actor IDs.
+    other = obj(row.get("target"))
+    key = row.get("targetID") or other.get("id")
+    if not target:
+        key = key or row.get("id")
+    if type(key) is int and key in actors:
+        return key
+    name = label(other.get("name") or row.get("targetName") or row.get("name"))
+    matches = [k for k, a in actors.items() if name and a["name"] == name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def roster(report, fight):
+    all_actors = rows(obj(report.get("masterData")).get("actors"))
+    ids = fight.get("friendlyPlayers")
+    return {
+        a["id"]: {"name": label(a.get("name")), "job": label(a.get("subType")),
+                  "server": label(a.get("server"))}
+        for a in all_actors if type(a.get("id")) is int
+        and (not isinstance(ids, list) or a["id"] in ids)
+    }
+
+
+def select_actor(actors, player):
+    if not player:
+        return None
+    matches = [
+        k for k, a in actors.items()
+        if player in {a["name"], str(k), a["name"] + "@" + a["server"]}
+    ]
+    if len(matches) != 1:
+        raise LogError("未唯一匹配本场玩家，请核对名字，重名时用 角色名@服务器 或本场队员编号。")
+    return matches[0]
+
+
+def ranking_rows(report, actors):
+    data = obj(report.get("rankings")).get("data")
+    details = obj(obj(obj(report.get("details")).get("data")).get("playerDetails"))
+    by_guid = {}
+    for group in details.values():
+        for d in rows(group):
+            aid = identify(actors, d)
+            if aid and type(d.get("guid")) is int:
+                by_guid[d["guid"]] = aid
+    individual, pairs = {}, []
+
+    def resolve(entry, suffix=""):
+        code = entry.get("id" + suffix)
+        if type(code) is int and code in by_guid:
+            return by_guid[code]
+        name = label(entry.get("name" + suffix))
+        job = label(entry.get("class" + suffix) or entry.get("spec" + suffix))
+        matches = [k for k, a in actors.items() if (name and a["name"] == name)
+                   or (not name and job and a["job"] == job)]
+        return matches[0] if len(matches) == 1 else None
+
+    for block in rows(data) or [obj(data)]:
+        for group in obj(block.get("roles")).values():
+            for rank in rows(obj(group).get("characters")):
+                key = resolve(rank)
+                pct = percentile(rank.get("rankPercent"))
+                amount = number(rank, "amount")
+                if rank.get("id_2") is not None or rank.get("class_2"):
+                    if rank.get("class") in HEALERS and rank.get("class_2") in HEALERS:
+                        pairs.append({"成员": [actor_name(actors, key), actor_name(actors, resolve(rank, "_2"))],
+                                      "合计rDPS": amount, "双奶分位": pct})
+                elif key:
+                    individual[key] = {"rDPS": amount, "rDPS分位": pct}
+    return individual, pairs
+
+
+def healing(row, seconds):
+    effective = number(row, "total", "effectiveHealing", "amount")
+    over = number(row, "overheal", "overhealing", "overHeal")
+    shield = number(row, "totalAbsorbed", "absorbed", "absorb", "shielding")
+    # Absorbs may already be included in the reported total.
+    result = {"有效治疗": effective, "过量治疗": over, "护盾吸收": shield}
+    if effective is not None and seconds > 0:
+        result["HPS"] = round(effective / seconds, 1)
+        if effective and shield is not None and shield <= effective:
+            result["护盾占有效治疗%"] = round(100 * shield / effective, 1)
+    if over is not None and effective is not None and over + effective:
+        result["过量占比%"] = round(100 * over / (effective + over), 1)
+    return result
+
+
+def resources(table, actors):
+    values = {}
+    for row in table_rows(table, "series"):
+        actor = identify(actors, row)
+        if not actor:
+            continue
+        for mp in [row, *rows(row.get("resources"))]:
+            kind = label(mp.get("resourceType") or mp.get("resourceName") or mp.get("type")).lower()
+            if kind not in {"mana", "mp", "魔力", "魔法值"}:
+                continue
+            values[actor] = {"最低MP": number(mp, "min", "minimum", "minValue"),
+                             "结束MP": number(mp, "end", "last", "endValue"),
+                             "恢复MP": number(mp, "gained", "gain", "totalGain"),
+                             "消耗MP": number(mp, "spent", "used", "totalSpent")}
+    return {k: v for k, v in values.items() if any(i is not None for i in v.values())}
+
+
+def mp_samples(page, actors):
+    samples = {}
+    for event in rows(obj(page).get("data")):
+        key = event.get("targetID")
+        if type(key) is not int or key not in actors or actors[key]["job"] not in HEALERS:
+            continue
+        value = number(obj(event.get("targetResources")), "mp", "mana")
+        if value is not None:
+            samples.setdefault(key, []).append(value)
+    return {k: {"受击采样最低MP": min(v), "末次采样MP": v[-1], "采样数": len(v)}
+            for k, v in samples.items()}
+
+
+def penalty(name):
+    return next((k for k, words in PENALTIES.items() if any(w in name.lower() for w in words)), None)
+
+
+def penalties(report, actors):
+    counts = {}
+    unknown = []
+    for aura in table_rows(report.get("debuffs"), "auras"):
+        kind = penalty(ability(aura))
+        if not kind:
+            continue
+        target = identify(actors, aura, target=True)
+        count = number(aura, "totalUses", "count", "uses")
+        if target and count is not None:
+            counts.setdefault(target, Counter())[kind] += count
+        else:
+            unknown.append({"状态": kind, "全队次数": count})
+    return counts, unknown
+
+
+def applications(page, actors):
+    counts = {}
+    for event in rows(obj(page).get("data")):
+        kind = penalty(ability(event))
+        if kind and event.get("type") in ("applydebuff", "applydebuffstack"):
+            key = identify(actors, event, target=True)
+            if key:
+                counts.setdefault(key, Counter())[kind] += 1
+    return counts
+
+
+def team(report, actors, seconds, deaths, counts, mp):
+    rankings, pairs = ranking_rows(report, actors)
+    heals = {}
+    for row in table_rows(report.get("healing")):
+        actor = identify(actors, row)
+        if actor:
+            heals[actor] = healing(row, seconds)
+    damage = {identify(actors, r): number(r, "total", "amount")
+              for r in table_rows(report.get("damage"))}
+    died = Counter(d["编号"] for d in deaths)
+    members = []
+    for key, actor in actors.items():
+        job = actor["job"]
+        members.append({
+            "编号": key, "角色": actor["name"], "职业": JOB_MAP.get(job, job),
+            "伤害": damage.get(key), **rankings.get(key, {}), **heals.get(key, {}),
+            "死亡次数": died[key] if obj(report.get("deaths")).get("data") is not None else None,
+            "减益次数": dict(counts[key]) if key in counts else None, **mp.get(key, {}),
+        })
+    return members, pairs
+
+
+def death_rows(table, actors, start):
+    result = []
+    for entry in table_rows(table, "deaths"):
+        at = number(entry, "timestamp", "time")
+        key = identify(actors, entry)
+        if at is None:
+            continue
+        cause = entry.get("killingBlow") or entry.get("ability")
+        result.append({
+            "编号": key, "角色": actor_name(actors, key) or label(entry.get("name")),
+            "秒": round((at - start) / 1000, 3),
+            "致死技": label(obj(cause).get("name") or cause) or label(entry.get("abilityName")),
+            "来源": label(obj(entry.get("source")).get("name") or entry.get("sourceName")),
+            "伤害": number(entry, "killingBlowAmount", "amount"),
+            "_time": at, "_events": rows(entry.get("events")),
+        })
+    return sorted(result, key=lambda d: d["_time"])
+
+
+def death_history(events, target, when, start):
+    lines = []
+    for event in events:
+        at = number(event, "timestamp", "time")
+        if at is None or not max(start, when - 8000) <= at <= when:
+            continue
+        if target and event.get("targetID") not in (None, target):
+            continue
+        kind = event.get("type")
+        if kind not in ("damage", "heal", "absorbed", "absorb", "calculateddamage", "calculatedheal"):
+            continue
+        info = obj(event.get("targetResources"))
+        lines.append({"距死亡秒": round((at - when) / 1000, 3), "事件": kind,
+                      "技能": ability(event), "数值": number(event, "amount"),
+                      "吸收": number(event, "absorbed"), "过量": number(event, "overheal"),
+                      "生命": number(info, "hitPoints", "hp") if info else number(event, "hitPoints", "hp"),
+                      "最大生命": number(info, "maxHitPoints", "maxHP"),
+                      "来源": label(obj(event.get("source")).get("name") or event.get("sourceName"))})
+    return sorted(lines, key=lambda r: r["距死亡秒"])[-24:]
+
+
+# PvE base recasts are an upper-bound reference, not evidence of a missed use.
+# job list is used only when a complete single-player cast stream confirms zero.
+TANKS = "Paladin Warrior DarkKnight Gunbreaker"
+SKILLS = {
+    7535: ("雪仇", "Reprisal", 60, TANKS),
+    7549: ("牵制", "Feint", 90, "Monk Dragoon Ninja Samurai Reaper Viper"),
+    7560: ("昏乱", "Addle", 90, "BlackMage Summoner RedMage Pictomancer"),
+    188: ("野战治疗阵", "Sacred Soil", 30, "Scholar"),
+    25868: ("疾风怒涛之计", "Expedient", 120, "Scholar"),
+    24298: ("坚角清汁", "Kerachole", 30, "Sage"),
+    24311: ("泛输血", "Panhaima", 120, "Sage"),
+    16536: ("节制", "Temperance", 120, "WhiteMage"),
+    3613: ("命运之轮", "Collective Unconscious", 60, "Astrologian"),
+    7385: ("武装戍卫", "Passage of Arms", 120, "Paladin"),
+    3540: ("圣光幕帘", "Divine Veil", 90, "Paladin"),
+    7388: ("摆脱", "Shake It Off", 90, "Warrior"),
+    16471: ("暗黑布道", "Dark Missionary", 90, "DarkKnight"),
+    16160: ("光之心", "Heart of Light", 90, "Gunbreaker"),
+    7436: ("连环计", "Chain Stratagem", 120, "Scholar"),
+    16552: ("占卜", "Divination", 120, "Astrologian"),
+    3557: ("战斗连祷", "Battle Litany", 120, "Dragoon"),
+    7396: ("义结金兰", "Brotherhood", 120, "Monk"),
+    118: ("战斗之声", "Battle Voice", 120, "Bard"),
+    16004: ("技巧舞步", "Technical Step", 120, "Dancer"),
+    7520: ("鼓励", "Embolden", 120, "RedMage"),
+    24405: ("神秘纹", "Arcane Circle", 120, "Reaper"),
+}
+SKILL_NAMES = {name.lower(): k for k, values in SKILLS.items() for name in values[:2]}
+MEDICINE = ("medicated", "tincture", "gemdraught", "potion", "强化药", "宝药", "幻药", "药汤", "爆发药")
+FOOD = ("well fed", "进食", "食事")
+
+
+def skill_id(row):
+    code = number(row, "abilityGameID", "guid") or number(obj(row.get("ability")), "guid", "id")
+    if code in SKILLS:
+        return code
+    name = ability(row).lower()
+    if any(s in name for s in MEDICINE):
+        return "爆发药"
+    if any(s in name for s in FOOD):
+        return "食物"
+    return SKILL_NAMES.get(name)
+
+
+def skill_stats(report, events, actors, selected, start, duration, complete):
+    counts, times = {}, {}
+    for cast in table_rows(report.get("casts")):
+        key = selected or identify(actors, cast)
+        for item in rows(cast.get("abilities")) or ([cast] if selected else []):
+            action = skill_id(item)
+            count = number(item, "total", "uses", "count")
+            if action and key and count is not None:
+                counts[key, action] = count
+    for event in events:
+        if event.get("type") != "cast":
+            continue
+        key = event.get("sourceID")
+        action = skill_id(event)
+        at = number(event, "timestamp")
+        if (type(key) is int and key in actors and (not selected or selected == key)
+                and action and at is not None):
+            times.setdefault((key, action), []).append(round((at - start) / 1000, 2))
+    if selected and complete and events:
+        for action, (_, _, _, jobs) in SKILLS.items():
+            if actors[selected]["job"] in jobs.split():
+                counts.setdefault((selected, action), 0)
+    for key, points in times.items():
+        if complete or key not in counts:
+            counts[key] = len(points)
+    out = []
+    for (key, action), uses in counts.items():
+        name, _, recast, _ = SKILLS.get(action, (action, "", 0, ""))
+        out.append({"角色": actor_name(actors, key), "技能": name, "次数": uses,
+                    "施放秒": times.get((key, action), [])[:20], "冷却秒": recast or None,
+                    "理论上限": int((duration - 1) // (1000 * recast)) + 1 if recast else None})
+    buffs = []
+    for field in ("buffs", "debuffs"):
+        for row in table_rows(report.get(field), "auras"):
+            if not skill_id(row):
+                continue
+            uptime = number(row, "totalUptime", "uptime")
+            buffs.append({"状态": ability(row), "应用次数": number(row, "totalUses", "uses"),
+                          "覆盖秒": uptime / 1000 if uptime is not None else None,
+                          "覆盖率%": round(uptime * 100 / duration, 2)
+                          if uptime is not None and uptime <= duration else None})
+    return {"关键技能": out, "状态汇总": buffs[:40],
+            "解释": "施放秒相对开怪。状态覆盖为所选目标或全队汇总，非逐次伤害快照。"
+                  "上限仅按基础冷却估算，未考虑等级同步、转场、死亡或留技能，不能据此判定漏减伤。"
+                  "未记录食物或药品不能证明未使用。"}

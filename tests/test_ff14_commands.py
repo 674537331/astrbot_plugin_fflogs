@@ -356,3 +356,21 @@ def test_duty_directory_shares_logs_switch(plugin):
         plugin.fflogs.list_duties.assert_awaited_once_with("8人 #2")
 
     asyncio.run(run())
+
+
+def test_logs_model_tools_share_switch_and_never_send(plugin):
+    event = message("复盘")
+    plugin.log_tools.run = AsyncMock(return_value="模型结果")
+
+    async def run():
+        assert await plugin.tool_fflogs(event, "角色", "白银乡", job="学者", metric="hps") == "模型结果"
+        assert plugin.log_tools.run.await_args.kwargs["job"] == "学者"
+        assert await plugin.tool_analyze_fflogs(event, report="123456789abcdefg", mode="skills") == "模型结果"
+        assert plugin.log_tools.run.await_args.kwargs["mode"] == "skills"
+        plugin.config["feature_switches"] = {"logs": False}
+        assert "关闭" in await plugin.tool_analyze_fflogs(event, report="123456789abcdefg")
+        assert "关闭" in await plugin.tool_fflogs(event, "角色", "白银乡")
+        assert plugin.log_tools.run.await_count == 2
+        event.send.assert_not_awaited()
+
+    asyncio.run(run())

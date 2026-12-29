@@ -19,7 +19,7 @@
     "type": "object",
     "items": {
       "logs": {
-        "description": "FFLogs查询",
+        "description": "FFLogs 战绩命令、目录和模型工具（角色查询及单场战报复盘）",
         "type": "bool",
         "default": true
       },

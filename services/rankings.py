@@ -11,6 +11,8 @@ class RankingResult:
     job: str
     kills: int | None = None
     median: float | None = None
+    amount: float | None = None
+    fastest_ms: float | None = None
 
     @property
     def sort_key(self):
@@ -27,6 +29,12 @@ class RankingResult:
         if self.kills is not None:
             parts.append(f"通关 {self.kills} 次")
         return " · ".join(parts)
+
+
+def nonnegative(value):
+    if type(value) in (int, float) and 0 <= value < float("inf"):
+        return value
+    return None
 
 
 def percentile(value):

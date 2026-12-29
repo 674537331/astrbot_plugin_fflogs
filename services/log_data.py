@@ -1,0 +1,157 @@
+"""Small, bounded FFLogs tool responses. No external URLs are fetched."""
+
+import asyncio
+import json
+import re
+import time
+from datetime import datetime, timedelta, timezone
+
+import httpx
+
+from .fflogs import FFLogsAPIError, RateLimited
+from .rankings import nonnegative
+
+CODE = re.compile(r"[A-Za-z0-9]{16}")
+QUOTA = """rateLimitData {
+  limitPerHour pointsSpentThisHour pointsResetIn
+  databaseLimitPerHour databasePointsSpentThisHour
+}"""
+SHANGHAI = timezone(timedelta(hours=8))
+
+
+class LogError(Exception):
+    """Safe message for the model, never raw GraphQL errors or response bodies."""
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def rows(value):
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def label(value):
+    return " ".join(value.split())[:100] if isinstance(value, str) else ""
+
+
+def number(row, *keys):
+    return next((row[k] for k in keys if nonnegative(row.get(k)) is not None), None)
+
+
+def timestamp(ms):
+    if nonnegative(ms) is not None and ms < 253402000000000:
+        return datetime.fromtimestamp(ms / 1000, SHANGHAI).isoformat(timespec="seconds")
+    return None
+
+
+def link(code, fight=None):
+    if not isinstance(code, str) or not CODE.fullmatch(code):
+        return None
+    if fight is not None and (type(fight) is not int or fight <= 0):
+        return None
+    path = f"https://cn.fflogs.com/reports/{code}"
+    return f"{path}?fight={fight}" if fight else path
+
+
+def chinese(report):
+    region = obj(report.get("region"))
+    return any(label(region.get(k)).lower() in {"cn", "china", "中国", "中国大陆", "国服"}
+               for k in ("slug", "compactName", "name"))
+
+
+def compact(data):
+    if isinstance(data, dict):
+        return {k: compact(v) for k, v in data.items() if v is not None and v != ""}
+    if isinstance(data, list):
+        return [compact(i) for i in data]
+    return data
+
+
+def encode(data):
+    """Trim whole rows, never return broken JSON or arbitrarily long event lists."""
+    result = compact(data)
+    while True:
+        text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if len(text) <= 14000:
+            return text
+        lists = [v for v in result.values() if isinstance(v, list) and len(v) > 1]
+        if not lists:
+            return json.dumps({"错误": "结果太长，请指定单个副本、角色或分析项目。"}, ensure_ascii=False)
+        target = max(lists, key=lambda v: len(json.dumps(v, ensure_ascii=False)))
+        del target[-max(1, len(target) // 5):]
+        result["输出截断"] = True
+
+
+class Budget:
+    """Serialize advanced tool calls per bot. Keep the last 5% for basic commands."""
+
+    def __init__(self, service):
+        self.service = service
+        self.lock = asyncio.Lock()
+        self.blocked_until = 0.0
+        self.checked_until = 0.0
+
+    def check(self):
+        remaining = self.blocked_until - time.monotonic()
+        if remaining > 0:
+            raise LogError(f"FFLogs 剩余额度不足，暂停深入查询，约 {int(remaining) + 1} 秒后重试。")
+
+    def update(self, rate):
+        now = time.monotonic()
+        reset = min(number(rate, "pointsResetIn") or 60, 3600)
+        for key, used in (("limitPerHour", "pointsSpentThisHour"),
+                          ("databaseLimitPerHour", "databasePointsSpentThisHour")):
+            limit, spent = number(rate, key), number(rate, used)
+            if limit and spent is not None:
+                self.checked_until = now + min(60, reset)
+                if spent >= limit * 0.95:
+                    self.blocked_until = now + reset
+
+
+class Request:
+    def __init__(self, budget):
+        self.budget = budget
+        self.warnings = []
+        self.calls = 0
+
+    async def fetch(self, query, variables, *, optional=False):
+        try:
+            self.budget.check()
+            if self.calls >= 6:
+                raise LogError("达到单次查询上限。")
+            self.calls += 1
+            payload = await self.budget.service._post(query, variables)
+            data = obj(obj(payload).get("data"))
+            self.budget.update(obj(data.get("rateLimitData")))
+            errors = rows(obj(payload).get("errors"))
+            if errors:
+                # Never echo upstream error text. It may include raw inputs.
+                messages = " ".join(str(e.get("message")) for e in errors).casefold()
+                if "archiv" in messages or "归档" in messages:
+                    raise LogError("战报已归档，当前公开接口无法读取。")
+                if "private" in messages or "permission" in messages:
+                    raise LogError("战报未公开或无权访问。")
+                if not (data.get("reportData") or data.get("characterData")):
+                    raise LogError("FFLogs 未返回可用数据，可能是参数不受支持或访问受限。")
+                self.warnings.append("部分 FFLogs 字段请求失败，缺失值不可视为零。")
+            if not data:
+                raise LogError("FFLogs 未返回可用数据。")
+            return data
+        except (LogError, RateLimited) as exc:
+            if not optional:
+                raise
+            self.warnings.append(str(exc))
+        except (httpx.HTTPError, asyncio.TimeoutError, OSError, FFLogsAPIError, ValueError) as exc:
+            if not optional:
+                raise LogError("FFLogs 请求失败，请稍后重试或检查凭据。") from exc
+            self.warnings.append("后续请求失败，已保留上一步结果。")
+        return {}
+
+    async def preflight(self):
+        self.budget.check()
+        if time.monotonic() >= self.budget.checked_until:
+            await self.fetch("query Budget { " + QUOTA + " }", {})
+            self.budget.check()
+            if time.monotonic() >= self.budget.checked_until:
+                raise LogError("无法确认 FFLogs 剩余额度，暂不执行深入查询。")

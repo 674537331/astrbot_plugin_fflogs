@@ -1,0 +1,131 @@
+"""Offline model tool contract, independent of any FFLogs credentials."""
+
+import asyncio
+import json
+import unittest
+from unittest.mock import AsyncMock
+
+from services import log_tools
+from services.fflogs import FFLogsService
+from services.log_data import encode
+
+
+def response(character):
+    return {"data": {"characterData": {"character": character}}}
+
+
+def quota(spent=1):
+    return {"data": {"rateLimitData": {
+        "limitPerHour": 1000, "pointsSpentThisHour": spent, "pointsResetIn": 200,
+        "databaseLimitPerHour": 300, "databasePointsSpentThisHour": 1,
+    }}}
+
+
+def zone(score, eid=93):
+    return {"difficulty": 101, "rankings": [{
+        "rankPercent": score, "totalKills": 6, "medianPercent": 0, "bestAmount": 18432.1,
+        "fastestKill": 156500, "encounter": {"id": eid}, "spec": "Scholar",
+    }]}
+
+
+class TestLogTools(unittest.TestCase):
+    def setUp(self):
+        self.svc = FFLogsService({})
+        self.tools = log_tools.FFLogsTools(self.svc)
+        self.svc._post = AsyncMock()
+
+    def query(self, **kwargs):
+        args = {"character_name": "测试角色", "server_name": "白银乡", "duty": "M1S"}
+        return json.loads(asyncio.run(self.tools.run(log_tools.search, **(args | kwargs))))
+
+    def test_field_projection_and_query(self):
+        self.svc._post.side_effect = [quota(), response({
+            "r0": zone(0), "r1": zone(99.5), "r2": zone(None), "r3": zone(90), "r4": zone(80),
+        })]
+        data = self.query(job="学者", metric="rdps,ndps,cdps,hps,双奶rdps", timeframe="Historical")
+        q, var = self.svc._post.await_args.args
+        assert "测试角色" not in q and var["job"] == "Scholar" and 'serverRegion: "CN"' in q
+        assert q.count("specName: $job") == q.count("timeframe: Historical") == 5
+        assert q.count("difficulty: 101") == 5 and "partition" not in q
+        assert "metric: healercombinedrdps" in q and "characterRankings" not in q
+        ranks = data["战绩"]
+        assert len(ranks) == 5 and ranks[0]["最佳分位"] == ranks[1]["中位分位"] == 0
+        assert "最佳分位" not in ranks[2] and ranks[2]["通关次数"] == 6
+        assert ranks[0]["最快秒"] == 156.5 and ranks[0]["最佳数值"] == 18432.1
+
+    def test_invalid_inputs_never_call_fflogs(self):
+        for args in [
+            {"job": "自定义"}, {"job": "战士", "metric": "healercombinedrdps"},
+            {"metric": "rdps) { token }"}, {"mode": "leaderboard"}, {"timeframe": "}"}, {"mode": None},
+            {"character_name": "id:123"}, {"server_name": "陆行鸟"}, {"duty": "8人"},
+            {"metric": "hps,rdps", "mode": "best"},
+        ]:
+            assert "错误" in self.query(**args)
+        self.svc._post.assert_not_awaited()
+
+    def test_budget_reserve_shared(self):
+        self.svc._post.side_effect = [quota(950)]
+        assert "额度" in self.query()["错误"]
+        assert "额度" in self.query(mode="recent")["错误"]
+        self.svc._post.assert_awaited_once()
+
+    def test_budget_db_reserve(self):
+        result = quota()
+        result["data"]["rateLimitData"]["databasePointsSpentThisHour"] = 299
+        self.svc._post.side_effect = [result]
+        assert "额度" in self.query()["错误"]
+        self.svc._post.assert_awaited_once()
+
+    def test_recent_skips_non_cn_and_does_not_open_reports(self):
+        sample = {"region": {"slug": "cn"}, "code": "123456789abcdefg", "startTime": 1700000000000,
+                  "zone": {"name": "绝本"}, "archiveStatus": {"isArchived": True, "isAccessible": False}}
+        self.svc._post.side_effect = [quota(), response({"recentReports": {"data": [
+            sample, {**sample, "region": {"slug": "jp"}}, {**sample, "code": "untrusted/../path"},
+        ]}})]
+        data = self.query(mode="recent")["近期战报"]
+        assert len(data) == 1 and data[0]["已归档"] and not data[0]["可访问"]
+        assert data[0]["开始"].endswith("+08:00")
+        assert self.svc._post.await_count == 2
+
+    def test_ultimate_best_and_teammate(self):
+        rank = {"rankPercent": 40, "report": {"code": "123456789abcdefg", "fightID": 12},
+                "otherPlayers": [{"name": "搭档", "spec": "Sage"}]}
+        self.svc._post.side_effect = [quota(), response({
+            "r0": {"ranks": []}, "r1": {"ranks": [rank]},
+            "r2": {"ranks": [dict(rank, rankPercent=98.5, spec="Scholar", rDPS=9000)]},
+            "r3": {"ranks": []},
+        })]
+        result = self.query(duty="绝神兵", job="治疗", mode="best")
+        assert result["最佳分位"] == 98.5 and result["编号"] == "43/1061"
+        assert result["数值"] == 9000 and result["战报"].endswith("?fight=12")
+        assert result["队友"][0] == {"角色": "搭档", "职业": "贤者"}
+        q = self.svc._post.await_args.args[0]
+        assert q.count("includeOtherPlayers: true") == q.count("partition: -1") == 4
+        assert "role: Healer" in q
+
+    def test_best_cannot_substitute_another_pull(self):
+        rank = {"rankPercent": 40, "report": {"code": "123456789abcdefg", "fightID": 12}}
+        self.svc._post.side_effect = [quota(), response({"r0": {"ranks": [rank, {"rankPercent": 99}]}})]
+        result = self.query(mode="best")
+        assert result["最佳分位"] == 99 and "战报" not in result and result["警告"]
+
+    def test_empty_and_partial(self):
+        self.svc._post.side_effect = [quota(), response({"r0": zone(95), "r1": None}),
+                                     response({"hidden": True}), response(None)]
+        result = self.query(metric="rdps,hps")
+        assert result["警告"] and len(result["战绩"]) == 1
+        assert "隐藏" in self.query()["错误"]
+        assert "白银乡" in self.query(server_name="白银香")["错误"]
+
+    def test_batch_preserves_earlier_results(self):
+        self.svc._load_directory = AsyncMock()
+        self.svc._directory_ok = True
+        self.svc._post.side_effect = [quota(), response({"r0": zone(90, 105)}), TimeoutError()]
+        result = self.query(duty="", metric="rdps,hps")
+        assert self.svc._post.await_count == 3
+        assert self.svc._post.await_args_list[1].args[0].count("zoneRankings") == 24
+        assert result["战绩"][0]["副本"] == "M12S" and result["警告"]
+
+    def test_bounded_json(self):
+        data = encode({"战绩": [{"角色": "测试" * 80}] * 500})
+        assert len(data) <= 14000 and json.loads(data)["输出截断"]
