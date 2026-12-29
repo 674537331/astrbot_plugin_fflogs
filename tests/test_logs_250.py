@@ -236,3 +236,49 @@ def test_limit_on_later_batch_keeps_results(monkeypatch):
     fights = [raids.Fight(str(i), i, i, "测试") for i in range(800, 825)]
     assert asyncio.run(service._fetch_character("角色", "白银乡", fights)) == ({}, True)
     assert len(calls) == 2 and not waits
+
+
+@pytest.mark.parametrize("header", ["2147483647", "9999999999", formatdate(1700086400, usegmt=True)])
+def test_excessive_retry_after_expires_in_one_hour(monkeypatch, header):
+    service, calls, waits, now = transport(monkeypatch, [(429, header), (200, None)])
+    assert "3600 秒" in run_query(service)
+    now[0] += 3599
+    assert "请求过于频繁" in run_query(service)
+    assert not waits and len(calls) == 1
+    now[0] += 1
+    assert "暂无记录" in run_query(service)
+    assert len(calls) == 2
+
+
+def test_fresh_directory_can_reject_unknown_duty_during_cooldown(monkeypatch):
+    service, calls, waits, now = transport(monkeypatch, [(429, "60")])
+    service._directory_ok = True
+    service._directory_at = now[0] + 120
+    assert "请求过于频繁" in run_query(service)
+    assert "未识别副本" in run_query(service, "无此副本")
+    assert "请求过于频繁" in run_query(service, "M1S")
+    service._directory_ok = False
+    assert "请求过于频繁" in run_query(service, "无此副本")
+    assert len(calls) == 1 and not waits
+
+
+@pytest.mark.parametrize("extension", [0.05, 2.0, 2.01])
+def test_shared_deadline_moves_while_waiting(monkeypatch, extension):
+    service, calls, waits, now = transport(monkeypatch, [(429, "1"), (200, None)])
+    sleep = fflogs.asyncio.sleep
+
+    async def concurrent_wait(delay):
+        await sleep(delay)
+        if len(waits) == 1:
+            # A second in-flight request has received a later Retry-After.
+            service._cooldown_until = now[0] + extension
+
+    monkeypatch.setattr(fflogs.asyncio, "sleep", concurrent_wait)
+    if extension <= 2:
+        assert asyncio.run(service._post("q", {})) == character({})
+        assert waits == pytest.approx([1, extension])
+        assert len(calls) == 2
+    else:
+        with pytest.raises(RateLimited):
+            asyncio.run(service._post("q", {}))
+        assert waits == [1] and len(calls) == 1
