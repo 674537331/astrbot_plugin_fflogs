@@ -1,0 +1,21 @@
+name: Publish v2.5.0
+on:
+  push:
+    branches: [release/v2.5.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == '674537331/astrbot_plugin_fflogs'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish verified master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            - 单查绝本时显示历史最佳和各资料片的最佳分位、职业、中位分位及通关次数。补齐绝神兵、绝巴哈、绝亚的旧分区，绝本查询覆盖所有排名分段，其他副本沿用默认口径。
+            - 单查普通战斗时补充中位分位和通关次数，M12S 分门神、本体显示。大范围动态目录查询折叠空分组，保留查询失败提示。
+            - 国服旧大区名直接提示填写服务器。未知服名仍正常查询，查无角色后提示相近服名。
+            - FFLogs 限流时共享冷却时间，短等待最多重试一次。更新凭据的 401 重试独立计数。
+        run: |
+          gh release create v2.5.0 --repo "$GITHUB_REPOSITORY" --target 34b716fd0f4043e8105e1d2c443eaea434b268d2 --title 'FF14 助手 v2.5.0' --notes "$NOTES" --latest
