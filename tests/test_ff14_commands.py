@@ -344,3 +344,15 @@ def test_gather_retry_checks_current_targets_and_original_recipient(
         assert [c.args[0] for c in send.await_args_list] == (["a", "a"] if keep_target else ["a"])
 
     asyncio.run(run())
+
+
+def test_duty_directory_shares_logs_switch(plugin):
+    plugin.fflogs.list_duties = AsyncMock(return_value="目录结果")
+
+    async def run():
+        assert "目录结果" in await command(plugin, "副本 8人 #2")
+        plugin.config["feature_switches"] = {"logs": False}
+        assert "关闭" in await command(plugin, "duties 7.x")
+        plugin.fflogs.list_duties.assert_awaited_once_with("8人 #2")
+
+    asyncio.run(run())

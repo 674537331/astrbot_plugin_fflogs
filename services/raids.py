@@ -42,10 +42,11 @@ class Fight:
     encounter: int
     group: str
     aliases: tuple[str, ...] = ()
+    savage: bool = False
 
     @property
     def difficulty(self):
-        return SAVAGE_DIFFICULTY_ID if self.group in (SAVAGE, OLD) else None
+        return SAVAGE_DIFFICULTY_ID if self.savage or self.group in (SAVAGE, OLD) else None
 
     @property
     def key(self):
@@ -90,7 +91,7 @@ FIGHTS = [
             ("绝欧", ("TOP", "欧米茄绝境验证战"), (53, 1068), 1077),
             ("绝龙诗", ("DSR", "幻想龙诗绝境战"), (45, 1065), 1076),
             ("绝亚", ("TEA", "亚历山大绝境战"), (43, 1062), 1075),
-            ("绝神兵", ("UWU", "究极神兵绝境战"), (43, 1061), 1074),
+            ("绝神兵", ("UWU", "究极神兵绝境战", "神兵绝"), (43, 1061), 1074),
             ("绝巴哈", ("UCOB", "巴哈姆特绝境战"), (43, 1060), 1073),
         )
         for z, e in (orig, (59, legacy))
@@ -176,12 +177,18 @@ def select_fights(fights: list[Fight], query: str) -> list[Fight]:
     ]
 
 
+def is_dawntrail(expansion):
+    return normalize(expansion.get("name") or "") in ALL_7 or any(
+        z.get("id") == 62 for z in expansion.get("zones") or []
+    )
+
+
 def optional_fights(expansions: list[dict]) -> list[Fight]:
     """Read ranked side duties from the Dawntrail directory, excluding normal variants."""
     output = []
     for expansion in expansions:
         zones = expansion.get("zones") or []
-        if not any(z.get("id") == 62 for z in zones):
+        if not is_dawntrail(expansion):
             continue
         for zone in zones:
             title = normalize(zone.get("name") or "")

@@ -2,14 +2,16 @@ import asyncio
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
 
-from . import raids
+from . import directory, raids
 from .http import config_text, create_http_client
 from .raids import FIGHTS
 from .raids import SAVAGE_DIFFICULTY_ID as SAVAGE_DIFFICULTY_ID
+from .storage import JsonStore
 
 FFLOGS_TOKEN_URL = "https://cn.fflogs.com/oauth/token"
 FFLOGS_API_URL = "https://cn.fflogs.com/api/v2/client"
@@ -62,14 +64,17 @@ class RankingResult:
 
 
 class FFLogsService:
-    def __init__(self, config: Mapping[str, Any]):
+    def __init__(self, config: Mapping[str, Any], data_dir: Path | None = None):
         self.config = config
         self.token: str | None = None
         self.token_expiry = 0.0
         self._auth_lock = asyncio.Lock()
         self._directory_lock = asyncio.Lock()
         self._directory_at = 0.0
-        self._extras = []
+        self._snapshot = JsonStore(data_dir / "fflogs-directory.json") if data_dir else None
+        self._restored = False
+        self._saved_at = 0.0
+        self._entries = [directory.fallback(f) for f in FIGHTS]
         self._directory_ok = False
 
     @staticmethod
@@ -164,39 +169,85 @@ class FFLogsService:
             return response.json()
         raise FFLogsAPIError("FFLogs authentication failed")
 
+    async def _restore_directory(self):
+        if not self._snapshot:
+            return
+        try:
+            cached = await asyncio.to_thread(self._snapshot.read, {})
+            stamp = cached["saved_at"]
+            age = time.time() - stamp
+            if cached.get("schema") != 1 or not 0 <= age or stamp <= 0:
+                return
+            self._entries = directory.build(cached["expansions"])
+            self._saved_at = stamp
+            if age < 21600:
+                self._directory_ok = True
+                self._directory_at = time.monotonic() + 21600 - age
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            return
+
     async def _load_directory(self):
         async with self._directory_lock:
+            if not self._restored:
+                await self._restore_directory()
+                self._restored = True
             if time.monotonic() < self._directory_at:
                 return
             try:
-                payload = await asyncio.wait_for(
-                    self._post(
-                        "{worldData{expansions{id zones{id name encounters{id name}}}}}", {}
-                    ),
-                    timeout=12,
-                )
-                expansions = payload["data"]["worldData"]["expansions"]
-                if payload.get("errors") or not any(
-                    z.get("id") == 62 for e in expansions for z in e.get("zones") or []
-                ):
+                payload = await asyncio.wait_for(self._post(directory.QUERY, {}), timeout=12)
+                if payload.get("errors"):
                     raise FFLogsAPIError("FFLogs directory unavailable")
-                self._extras = raids.optional_fights(expansions)
-                self._directory_ok = True
-                self._directory_at = time.monotonic() + 21600
-            except FFLogsConfigurationError:
-                raise
+                expansions = payload["data"]["worldData"]["expansions"]
+                entries = directory.build(expansions)
             except Exception as exc:
                 self._directory_ok = False
                 self._directory_at = time.monotonic() + 120
-                logger.warning("FFLogs 扩展目录不可用：%s", type(exc).__name__)
+                logger.warning("FFLogs 目录不可用：%s", type(exc).__name__)
+                return
+            self._entries = entries
+            self._directory_ok = True
+            self._saved_at = time.time()
+            self._directory_at = time.monotonic() + 21600
+            if self._snapshot:
+                try:
+                    await asyncio.to_thread(
+                        self._snapshot.write,
+                        {"schema": 1, "saved_at": self._saved_at, "expansions": expansions},
+                    )
+                except OSError:
+                    logger.warning("无法写入 FFLogs 目录缓存，本次使用内存数据。")
+
+    def _directory_notice(self):
+        if self._directory_ok:
+            return ""
+        if self._saved_at:
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(self._saved_at))
+            return f"\n⚠️ FFLogs 目录暂不可用，使用 {stamp} 的缓存。"
+        return "\n⚠️ FFLogs 目录暂不可用，仅显示内置副本。请检查 API 凭据或稍后重试。"
+
+    async def list_duties(self, argument: str = "") -> str:
+        await self._load_directory()
+        return directory.render(self._entries, argument) + self._directory_notice()
 
     async def _fetch_character(self, character_name, server_name, fights):
         variables = {"name": character_name, "server": server_name, "region": "CN"}
-        payload = await self._post(self._build_query(zone_rankings(fights)), variables)
-        data = (payload.get("data") or {}).get("characterData") or {}
-        if "character" not in data or (payload.get("errors") and not data["character"]):
-            raise FFLogsAPIError("FFLogs 未返回可用战绩")
-        return data["character"], bool(payload.get("errors"))
+        zones = zone_rankings(fights)
+        combined = {}
+        partial = False
+        for offset in range(0, len(zones), 24):
+            query = self._build_query(zones[offset : offset + 24])
+            payload = await self._post(query, variables)
+            data = (payload.get("data") or {}).get("characterData") or {}
+            if "character" not in data or (payload.get("errors") and not data["character"]):
+                if not combined:
+                    raise FFLogsAPIError("FFLogs 未返回可用战绩")
+                partial = True
+                continue
+            if not isinstance(data["character"], dict):
+                return (combined, True) if combined else (None, False)
+            combined.update(data["character"])
+            partial = partial or bool(payload.get("errors"))
+        return combined, partial
 
     @classmethod
     def extract_results(
@@ -269,7 +320,7 @@ class FFLogsService:
     def format_results(cls, character_name, server_name, results, fights=None):
         selected = FIGHTS if fights is None else fights
         message = [f"📊 FFLogs 战绩 · {character_name} @ {server_name}"]
-        for group in raids.GROUPS:
+        for group in dict.fromkeys([*raids.GROUPS, *(f.group for f in selected)]):
             names = list(dict.fromkeys(f.name for f in selected if f.group == group))
             if names:
                 message.append(f"\n【{group}】")
@@ -282,21 +333,25 @@ class FFLogsService:
         if not character_name or not server_name:
             return "❌ 角色名和服务器名不能为空。"
         key = raids.normalize(duty)
+        if duty.strip() and not key:
+            return "❌ 未识别副本，请用 /ff14 副本 查看目录。"
         fights = raids.select_fights(FIGHTS, duty)
-        directory = not fights or not key or key in raids.ALL_7
-        if directory:
+        use_directory = not fights or not key or key in raids.ALL_7 or raids.group_for(key) in (
+            raids.ULTIMATE, *raids.SIDE
+        )
+        if use_directory:
             await self._load_directory()
-            fights = raids.select_fights(FIGHTS + self._extras, duty)
+            if not key:
+                # Do not turn the existing default command into an all-expansion request.
+                fights = FIGHTS + [e.fight for e in self._entries if e.fight.group in raids.SIDE]
+            elif raids.group_for(key) in raids.SIDE:
+                fights = raids.select_fights([e.fight for e in self._entries], duty)
+            else:
+                fights = [e.fight for e in directory.select(self._entries, duty)]
         if not fights:
-            if raids.group_for(key) in raids.SIDE:
-                return (
-                    "⚠️ FFLogs 暂未提供可确认的该副本排行。"
-                    if self._directory_ok
-                    else "⚠️ FFLogs 副本目录暂不可用，请重试。"
-                )
-            return (
-                "❌ 未识别副本。可填写 M1S、M12S、绝伊甸、极恩欧、幻神龙、灭云、血塔、魔塔或 7.x。"
-            )
+            if raids.group_for(key) in raids.SIDE and self._directory_ok:
+                return "⚠️ FFLogs 暂未提供可确认的该副本排行。"
+            return "❌ 未识别副本，请用 /ff14 副本 查看目录。" + self._directory_notice()
         character, partial = await self._fetch_character(character_name, server_name, fights)
         if not isinstance(character, dict):
             return f"❌ 未找到角色：{character_name} @ {server_name}"
@@ -305,6 +360,6 @@ class FFLogsService:
         )
         if partial:
             text += "\n⚠️ 部分副本接口失败，结果可能不完整。"
-        if directory and not self._directory_ok:
-            text += "\n⚠️ 扩展目录不可用，异闻、深读和深想排行可能不完整。"
+        if use_directory:
+            text += self._directory_notice()
         return text

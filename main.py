@@ -76,7 +76,7 @@ class FF14LogsPlugin(Star):
         super().__init__(context)
         self.config = config
         self.data_dir = get_plugin_data_dir()
-        self.fflogs = FFLogsService(config)
+        self.fflogs = FFLogsService(config, self.data_dir)
         self.ffxiv = FFXIVService(config)
         self.xivapi = XIVAPIService(config, self.data_dir)
         self.wiki = WikiService(config, self.data_dir, self.xivapi)
@@ -333,6 +333,7 @@ class FF14LogsPlugin(Star):
         return """🛡️ FF14 助手
 
 /ff14 help　显示帮助
+/ff14 副本 [分类] [#页码]　如 7.x、绝本、零式、8人
 /ff14 logs <角色> <服务器> [副本]　如 M12S、绝伊甸、极恩欧、7.x（兼容 /fflogs）
 /ff14 price <物品>　国服最低单价前5服，模糊查询后用 /ff14 price #2 选择
 /ff14 diag　运行诊断（仅 AstrBot 管理员）
@@ -348,7 +349,7 @@ class FF14LogsPlugin(Star):
 
     @filter.command("ff14")
     async def cmd_ff14(self, event: AstrMessageEvent):
-        """FF14 助手统一入口。用法：/ff14 help|diag|logs|price|wiki|patch|ocean|fashion|pvp|events|calendar|subscribe|unsubscribe"""
+        """FF14 助手统一入口。用法：/ff14 help|diag|logs|副本|price|wiki|patch|ocean|fashion|pvp|events|calendar|subscribe|unsubscribe"""
 
         rest = self._command_rest(event, "ff14")
         if not rest:
@@ -362,6 +363,14 @@ class FF14LogsPlugin(Star):
             yield event.plain_result(self.help_text())
         elif command == "diag":
             yield event.plain_result(await self._diagnose(event))
+        elif command in {"副本", "duties"}:
+            error = self._feature_error("logs", "FFLogs")
+            result = error or await self._run_query(
+                "查询 FFLogs 副本目录",
+                lambda: self.fflogs.list_duties(argument),
+                "❌ 副本目录查询失败，请稍后重试。",
+            )
+            yield event.plain_result(result)
         elif command == "logs":
             yield event.plain_result(await self._logs_result(argument))
         elif command == "price":
@@ -662,7 +671,7 @@ class FF14LogsPlugin(Star):
         active = self._scheduler_task and not self._scheduler_task.done()
         valid, issues = self._target_status()
         lines = [
-            "🩺 FF14 助手 v2.3.0 运行诊断",
+            "🩺 FF14 助手 v2.4.0 运行诊断",
             f"调度器 · {'运行中' if active else '未运行'}",
             f"提醒类型 {len(reminder_types(self.config))} 种 · 有效目标 {valid} · 跳过 {len(issues)}",
         ]
