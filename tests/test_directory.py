@@ -114,3 +114,24 @@ def test_corrupt_cache_and_unusable_directory_use_builtin(tmp_path):
     service._post = AsyncMock(return_value={"data": {"worldData": {"expansions": []}}})
     text = asyncio.run(service.list_duties("M12S"))
     assert "内置" in text and "73/104" in text and "73/105" in text
+
+
+def test_large_expansion_batches_and_punctuation_never_queries_everything():
+    service = FFLogsService({})
+    zones = [zone(500 + i, "新分区", 2000 + i, f"首领{i}") for i in range(25)]
+    expansions = [{"name": "新资料片", "zones": zones}]
+
+    def response(i):
+        row = {"encounter": {"id": 2000 + i}, "rankPercent": 80}
+        character = {f"z{500 + i}": {"rankings": [row]}}
+        return {"data": {"characterData": {"character": character}}}
+
+    service._post = AsyncMock(side_effect=[
+        {"data": {"worldData": {"expansions": expansions}}},
+        response(0), response(24),
+    ])
+    assert "未识别" in asyncio.run(service.query("角色", "白银乡", "（）"))
+    service._post.assert_not_awaited()
+    result = asyncio.run(service.query("角色", "白银乡", "新资料片"))
+    assert "首领0" in result and "首领24" in result
+    assert [call.args[0].count("zoneRankings") for call in service._post.await_args_list] == [0, 24, 1]

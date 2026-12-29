@@ -231,11 +231,23 @@ class FFLogsService:
 
     async def _fetch_character(self, character_name, server_name, fights):
         variables = {"name": character_name, "server": server_name, "region": "CN"}
-        payload = await self._post(self._build_query(zone_rankings(fights)), variables)
-        data = (payload.get("data") or {}).get("characterData") or {}
-        if "character" not in data or (payload.get("errors") and not data["character"]):
-            raise FFLogsAPIError("FFLogs 未返回可用战绩")
-        return data["character"], bool(payload.get("errors"))
+        zones = zone_rankings(fights)
+        combined = {}
+        partial = False
+        for offset in range(0, len(zones), 24):
+            query = self._build_query(zones[offset : offset + 24])
+            payload = await self._post(query, variables)
+            data = (payload.get("data") or {}).get("characterData") or {}
+            if "character" not in data or (payload.get("errors") and not data["character"]):
+                if not combined:
+                    raise FFLogsAPIError("FFLogs 未返回可用战绩")
+                partial = True
+                continue
+            if not isinstance(data["character"], dict):
+                return (combined, True) if combined else (None, False)
+            combined.update(data["character"])
+            partial = partial or bool(payload.get("errors"))
+        return combined, partial
 
     @classmethod
     def extract_results(
@@ -321,6 +333,8 @@ class FFLogsService:
         if not character_name or not server_name:
             return "❌ 角色名和服务器名不能为空。"
         key = raids.normalize(duty)
+        if duty.strip() and not key:
+            return "❌ 未识别副本，请用 /ff14 副本 查看目录。"
         fights = raids.select_fights(FIGHTS, duty)
         use_directory = not fights or not key or key in raids.ALL_7 or raids.group_for(key) in (
             raids.ULTIMATE, *raids.SIDE
@@ -338,8 +352,6 @@ class FFLogsService:
             if raids.group_for(key) in raids.SIDE and self._directory_ok:
                 return "⚠️ FFLogs 暂未提供可确认的该副本排行。"
             return "❌ 未识别副本，请用 /ff14 副本 查看目录。" + self._directory_notice()
-        if len(zone_rankings(fights)) > 24:
-            return "分区过多，请用 /ff14 副本 查看目录，按分区名或分区ID/BossID 查询。"
         character, partial = await self._fetch_character(character_name, server_name, fights)
         if not isinstance(character, dict):
             return f"❌ 未找到角色：{character_name} @ {server_name}"
