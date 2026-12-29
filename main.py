@@ -19,8 +19,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
-from .services import FFLogsConfigurationError, FFLogsService, FFXIVService
-from .services import log_tools
+from .services import FFLogsConfigurationError, FFLogsService, FFXIVService, log_tools
 from .services.calendar import (
     CALENDAR_TEMPLATE,
     DEFAULT_CALENDAR_SECTIONS,
