@@ -10,7 +10,7 @@ help: |
   5. 使用 /ff14 patch、/ff14 ocean、/ff14 fashion、/ff14 pvp、/ff14 events、/ff14 calendar 查询游戏资料。
   6. 使用 /ff14 subscribe 和 /ff14 unsubscribe 管理当前会话提醒。群聊操作需要 AstrBot 管理员权限。
   7. AstrBot 管理员使用 /ff14 diag 检查调度器、订阅、缓存和数据源。
-version: 2.4.0
+version: 2.4.1
 author: RyanVaderAN
 repo: https://github.com/674537331/astrbot_plugin_fflogs
 license: GPL-3.0

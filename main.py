@@ -293,7 +293,7 @@ class FF14LogsPlugin(Star):
         Args:
             character_name(string): 玩家角色名，例如“冰冷”
             server_name(string): 玩家所在服务器名，例如“白银乡”
-            duty(string): 可选的副本或分组，例如 M12S、绝伊甸、极恩欧、7.x。
+            duty(string): 可选的副本名、分组、动态目录中的 Boss 名或分区ID/BossID，例如 M12S、绝伊甸、7.x、73/104。人数和“其他”仅用于浏览目录。
         """
 
         del event
@@ -671,7 +671,7 @@ class FF14LogsPlugin(Star):
         active = self._scheduler_task and not self._scheduler_task.done()
         valid, issues = self._target_status()
         lines = [
-            "🩺 FF14 助手 v2.4.0 运行诊断",
+            "🩺 FF14 助手 v2.4.1 运行诊断",
             f"调度器 · {'运行中' if active else '未运行'}",
             f"提醒类型 {len(reminder_types(self.config))} 种 · 有效目标 {valid} · 跳过 {len(issues)}",
         ]
