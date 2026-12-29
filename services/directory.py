@@ -32,7 +32,7 @@ TITLES = {
 }
 VERSIONS = {normalize(s): n for n, names in TITLES.items() for s in names}
 # Fallback only. Old ultimates have separate original and legacy ranking zones.
-LEGACY = {43: 4, 45: 6, 53: 6, 59: 7, 44: 6, 49: 6, 54: 6}
+LEGACY = {**raids.ULT_VERSIONS, 44: 6, 49: 6, 54: 6}
 PAGE_SIZE = 12
 SIZE_FILTER = re.compile(r"(\d{1,3})人(?:本)?")
 # Only generic category names span expansions. Keep tier and duty aliases specific.
@@ -126,7 +126,10 @@ def build(expansions):
                 else:
                     group = f"{heading(title)} · {label}"
                     kind = classify(label, name, difficulties, savage)
-                    f = Fight(name, zid, eid, group, savage=savage and kind == "零式")
+                    f = Fight(
+                        name, zid, eid, group,
+                        savage=savage and kind == "零式", ultimate=kind == "绝本",
+                    )
                 if kind == "异闻":
                     f = replace(f, ranking_difficulty=criterion_difficulty(difficulties))
                 rows[key] = Entry(f, title, label, sizes, kind)

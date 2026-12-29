@@ -1,21 +1,36 @@
 import asyncio
+import math
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from difflib import get_close_matches
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 from astrbot.api import logger
 
-from . import directory, raids
+from . import directory, raids, rankings
 from .http import config_text, create_http_client
 from .raids import FIGHTS
 from .raids import SAVAGE_DIFFICULTY_ID as SAVAGE_DIFFICULTY_ID
+from .rankings import RankingResult
 from .storage import JsonStore
 
 FFLOGS_TOKEN_URL = "https://cn.fflogs.com/oauth/token"
 FFLOGS_API_URL = "https://cn.fflogs.com/api/v2/client"
+
+
+OLD_DATA_CENTERS = {"陆行鸟", "莫古力", "猫小胖", "豆豆柴"}
+# Suggestions only. Unknown worlds must still be sent to FFLogs.
+CN_WORLDS = frozenset(
+    (
+        "拉诺西亚 幻影群岛 神意之地 萌芽池 红玉海 宇宙和音 沃仙曦染 晨曦王座 "
+        "潮风亭 神拳痕 白银乡 白金幻象 旅人栈桥 拂晓之间 龙巢神殿 梦羽宝镜 "
+        "紫水栈桥 延夏 静语庄园 摩杜纳 海猫茶屋 柔风海湾 琥珀原 "
+        "水晶塔 银泪湖 太阳海岸 伊修加德 红茶川"
+    ).split()
+)
 
 
 JOB_MAP = {
@@ -44,7 +59,7 @@ JOB_MAP = {
 
 
 def zone_rankings(fights):
-    return tuple(dict.fromkeys((f.key, f.zone, f.difficulty) for f in fights))
+    return tuple(dict.fromkeys((f.key, f.zone, f.difficulty, f.is_ultimate) for f in fights))
 
 
 FFLOGS_ZONE_RANKINGS = zone_rankings(FIGHTS)
@@ -58,10 +73,24 @@ class FFLogsAPIError(RuntimeError):
     """FFLogs returned an invalid or unsuccessful response."""
 
 
-@dataclass(frozen=True)
-class RankingResult:
-    percent: float | None
-    job: str
+class RateLimited(FFLogsAPIError):
+    def __init__(self, seconds):
+        super().__init__(f"FFLogs 请求过于频繁，请 {max(1, math.ceil(seconds))} 秒后重试。")
+
+
+def retry_delay(header):
+    """Retry-After may be either a delay in seconds or an HTTP date."""
+    if header:
+        try:
+            delay = float(header)
+            if math.isfinite(delay) and 0 <= delay <= 2147483647:
+                return delay
+        except ValueError:
+            try:
+                return max(0.0, parsedate_to_datetime(header).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+    return 1.5
 
 
 class FFLogsService:
@@ -70,6 +99,7 @@ class FFLogsService:
         self.token: str | None = None
         self.token_expiry = 0.0
         self._auth_lock = asyncio.Lock()
+        self._cooldown_until = 0.0
         self._directory_lock = asyncio.Lock()
         self._directory_at = 0.0
         self._snapshot = JsonStore(data_dir / "fflogs-directory.json") if data_dir else None
@@ -81,10 +111,12 @@ class FFLogsService:
     @staticmethod
     def build_zone_rankings_query(zones=FFLOGS_ZONE_RANKINGS) -> str:
         lines = []
-        for alias, zone_id, difficulty_id in zones:
+        for alias, zone_id, difficulty_id, ultimate in zones:
             args = f"zoneID: {zone_id}"
             if difficulty_id is not None:
                 args += f", difficulty: {difficulty_id}"
+            if ultimate:
+                args += ", partition: -1"
             lines.append(f"                  {alias}: zoneRankings({args})")
         return "\n".join(lines)
 
@@ -149,26 +181,49 @@ class FFLogsService:
         }}
         """
 
+    def _check_cooldown(self):
+        remaining = self._cooldown_until - time.monotonic()
+        if remaining > 0:
+            raise RateLimited(remaining)
+
     async def _post(self, query, variables):
-        for attempt in range(2):
-            async with self._auth_lock:
-                if not self.token or time.time() >= self.token_expiry:
-                    await self._get_token()
-                token = self.token
-            async with create_http_client(self.config, timeout=20.0) as client:
-                response = await client.post(
-                    FFLOGS_API_URL,
-                    headers={"Authorization": f"Bearer {token}"},
-                    json={"query": query, "variables": variables},
-                )
-            if response.status_code == 401 and not attempt:
+        refreshed = False
+        retried = False
+        while True:
+            self._check_cooldown()
+            token = None
+            try:
                 async with self._auth_lock:
-                    if self.token == token:
-                        self.token = None
-                continue
-            response.raise_for_status()
-            return response.json()
-        raise FFLogsAPIError("FFLogs authentication failed")
+                    self._check_cooldown()
+                    if not self.token or time.time() >= self.token_expiry:
+                        await self._get_token()
+                    token = self.token
+                async with create_http_client(self.config, timeout=20.0) as client:
+                    response = await client.post(
+                        FFLOGS_API_URL,
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={"query": query, "variables": variables},
+                    )
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as exc:
+                response = exc.response
+                if response.status_code == 401 and token and not refreshed:
+                    refreshed = True
+                    async with self._auth_lock:
+                        if self.token == token:
+                            self.token = None
+                    continue
+                if response.status_code != 429:
+                    raise
+                delay = retry_delay(response.headers.get("Retry-After"))
+                now = time.monotonic()
+                self._cooldown_until = max(self._cooldown_until, now + delay)
+                wait = self._cooldown_until - now
+                if retried or wait > 3:
+                    raise RateLimited(wait) from exc
+                retried = True
+                await asyncio.sleep(wait)
 
     async def _restore_directory(self):
         if not self._snapshot:
@@ -203,6 +258,10 @@ class FFLogsService:
                     raise FFLogsAPIError("FFLogs directory unavailable")
                 expansions = payload["data"]["worldData"]["expansions"]
                 entries = directory.build(expansions)
+            except RateLimited:
+                self._directory_ok = False
+                self._directory_at = self._cooldown_until
+                return
             except FFLogsConfigurationError:
                 # Config changes should be effective immediately, with no retry cooldown.
                 self._directory_ok = False
@@ -228,6 +287,9 @@ class FFLogsService:
     def _directory_notice(self):
         if self._directory_ok:
             return ""
+        if self._cooldown_until > time.monotonic():
+            source = "本地缓存" if self._saved_at else "内置副本"
+            return f"\n⚠️ FFLogs 限流，暂时使用{source}。"
         if self._saved_at:
             stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(self._saved_at))
             return f"\n⚠️ FFLogs 目录暂不可用，使用 {stamp} 的缓存。"
@@ -269,88 +331,53 @@ class FFLogsService:
         return combined, partial
 
     @classmethod
-    def extract_results(
-        cls,
-        character_data: Mapping[str, Any],
-        fights=None,
-    ) -> dict[str, RankingResult]:
-        results: dict[str, RankingResult] = {}
-        lookup = {(f.key, f.encounter): f for f in (FIGHTS if fights is None else fights)}
+    def _records(cls, character_data, fights):
+        records = {}
+        lookup = {(f.key, f.encounter): f for f in fights}
         for alias, zone in character_data.items():
-            if not isinstance(zone, dict):
+            if not isinstance(zone, dict) or not isinstance(zone.get("rankings"), list):
                 continue
-            rankings = zone.get("rankings")
-            if not isinstance(rankings, list):
-                continue
-
-            for ranking in rankings:
-                if not isinstance(ranking, dict):
+            for row in zone["rankings"]:
+                if not isinstance(row, dict) or not isinstance(row.get("encounter"), dict):
                     continue
-                encounter = ranking.get("encounter")
-                if not isinstance(encounter, dict):
-                    continue
-                fight = lookup.get((alias, encounter.get("id")))
+                fight = lookup.get((alias, row["encounter"].get("id")))
                 if not fight or (
-                    fight.difficulty and cls.get_difficulty_id(ranking, zone) != fight.difficulty
+                    fight.difficulty and cls.get_difficulty_id(row, zone) != fight.difficulty
                 ):
                     continue
-                name = fight.name
-                kills = ranking.get("totalKills")
+                kills = row.get("totalKills")
+                if type(kills) is not int or kills < 0:
+                    kills = None
                 if kills == 0:
                     continue
-                if ranking.get("rankPercent") is None:
-                    if type(kills) is not int or kills < 1:
-                        continue
-                    percent = None
-                else:
-                    try:
-                        percent = float(ranking["rankPercent"])
-                    except (TypeError, ValueError):
-                        continue
-                    if not 0 <= percent <= 100:
-                        continue
-                spec_name = str(ranking.get("spec") or "")
-                result = RankingResult(percent, JOB_MAP.get(spec_name, spec_name))
-                current = results.get(name)
-                if current is None or (
-                    percent is not None and (current.percent is None or percent > current.percent)
-                ):
-                    results[name] = result
-        return results
-
-    @staticmethod
-    def _ranking_lines(
-        results: Mapping[str, RankingResult],
-        display_order: list[str],
-    ) -> list[str]:
-        lines = []
-        for name in display_order:
-            result = results.get(name)
-            if result is not None:
-                score = "已通关，暂无分位" if result.percent is None else f"{result.percent:>4.1f}"
-                lines.append(
-                    f"  {name.ljust(8)}: {score}" + (f" ({result.job})" if result.job else ""),
+                value = row.get("rankPercent")
+                percent = rankings.percentile(value)
+                if percent is None and (value is not None or not kills):
+                    continue
+                spec = str(row.get("spec") or "")
+                result = RankingResult(
+                    percent, JOB_MAP.get(spec, spec), kills, rankings.percentile(row.get("medianPercent"))
                 )
-        if not lines and len(display_order) == 1:
-            return [f"  {display_order[0]} · 暂无记录"]
-        return lines or ["  暂无记录"]
+                current = records.get(fight)
+                if current is None or result.sort_key > current.sort_key:
+                    records[fight] = result
+        return records
 
     @classmethod
-    def format_results(cls, character_name, server_name, results, fights=None):
-        selected = FIGHTS if fights is None else fights
-        message = [f"📊 FFLogs 战绩 · {character_name} @ {server_name}"]
-        for group in dict.fromkeys([*raids.GROUPS, *(f.group for f in selected)]):
-            names = list(dict.fromkeys(f.name for f in selected if f.group == group))
-            if names:
-                message.append(f"\n【{group}】")
-                message.extend(cls._ranking_lines(results, names))
-        return "\n".join(message)
+    def extract_results(cls, character_data, fights=None) -> dict[str, RankingResult]:
+        return rankings.best_by_name(cls._records(character_data, FIGHTS if fights is None else fights))
+
+    @staticmethod
+    def format_results(character_name, server_name, results, fights=None):
+        return rankings.summary(character_name, server_name, results, FIGHTS if fights is None else fights)
 
     async def query(self, character_name: str, server_name: str, duty: str = "") -> str:
         character_name = character_name.strip()
         server_name = server_name.strip()
         if not character_name or not server_name:
             return "❌ 角色名和服务器名不能为空。"
+        if server_name in OLD_DATA_CENTERS:
+            return "❌ 请填写具体服务器名（例如白银乡），不要填旧大区名。"
         key = raids.normalize(duty)
         if duty.strip() and not key:
             return "❌ 未识别副本，请用 /ff14 副本 查看目录。"
@@ -374,13 +401,41 @@ class FFLogsService:
         if not fights:
             if raids.group_for(key) in raids.SIDE and self._directory_ok:
                 return "⚠️ FFLogs 暂未提供可确认的该副本排行。"
+            if self._cooldown_until > time.monotonic():
+                return f"⚠️ {RateLimited(self._cooldown_until - time.monotonic())}"
             return "❌ 未识别副本，请用 /ff14 副本 查看目录。" + self._directory_notice()
-        character, partial = await self._fetch_character(character_name, server_name, fights)
+        try:
+            character, partial = await self._fetch_character(character_name, server_name, fights)
+        except RateLimited as exc:
+            return f"⚠️ {exc}"
         if not isinstance(character, dict):
-            return f"❌ 未找到角色：{character_name} @ {server_name}"
-        text = self.format_results(
-            character_name, server_name, self.extract_results(character, fights), fights
-        )
+            message = f"❌ 未找到角色：{character_name} @ {server_name}"
+            if server_name not in CN_WORLDS:
+                matches = get_close_matches(server_name, CN_WORLDS, n=1, cutoff=0.65)
+                if matches:
+                    message += f"\n服务器名可能有误，是否想查「{matches[0]}」？"
+            return message
+        records = self._records(character, fights)
+        results = rankings.best_by_name(records)
+        failed = set()
+        for alias in {f.key for f in fights}:
+            zone = character.get(alias)
+            if (partial or alias in character) and (
+                not isinstance(zone, dict) or not isinstance(zone.get("rankings"), list)
+            ):
+                failed.add(alias)
+        partial = partial or bool(failed)
+        names = {f.name for f in fights}
+        single = len(names) == 1
+        if single and fights[0].is_ultimate:
+            text = rankings.ultimate_report(character_name, server_name, fights, records, partial)
+        elif single or names == {"M12S", "M12S-门"}:
+            text = rankings.detailed_report(character_name, server_name, fights, results, failed)
+        else:
+            dynamic = bool(key) and key not in raids.ALL_7 and not raids.group_for(key)
+            text = rankings.summary(
+                character_name, server_name, results, fights, collapse=dynamic, failed=failed
+            )
         if partial:
             text += "\n⚠️ 部分副本接口失败，结果可能不完整。"
         if use_directory:

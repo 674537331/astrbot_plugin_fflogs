@@ -293,7 +293,7 @@ class FF14LogsPlugin(Star):
         Args:
             character_name(string): 玩家角色名，例如“冰冷”
             server_name(string): 玩家所在服务器名，例如“白银乡”
-            duty(string): 可选的副本名、分组、动态目录中的 Boss 名或分区ID/BossID，例如 M12S、绝伊甸、7.x、73/104。人数和“其他”仅用于浏览目录。
+            duty(string): 可选的副本名、分组、动态目录中的 Boss 名或分区ID/BossID，例如 M12S、绝伊甸、7.x、73/104。单查绝本按资料片展示，人数和“其他”仅用于浏览目录。
         """
 
         del event
@@ -334,7 +334,7 @@ class FF14LogsPlugin(Star):
 
 /ff14 help　显示帮助
 /ff14 副本 [分类] [#页码]　如 7.x、绝本、零式、8人
-/ff14 logs <角色> <服务器> [副本]　如 M12S、绝伊甸、极恩欧、7.x（兼容 /fflogs）
+/ff14 logs <角色> <服务器> [副本]　如 M12S、绝神兵、7.x。单查绝本按版本显示（兼容 /fflogs）
 /ff14 price <物品>　国服最低单价前5服，模糊查询后用 /ff14 price #2 选择
 /ff14 diag　运行诊断（仅 AstrBot 管理员）
 /ff14 wiki <关键词>　资料和兑换材料，回复 /ff14 wiki #编号 选择候选
@@ -671,7 +671,7 @@ class FF14LogsPlugin(Star):
         active = self._scheduler_task and not self._scheduler_task.done()
         valid, issues = self._target_status()
         lines = [
-            "🩺 FF14 助手 v2.4.1 运行诊断",
+            "🩺 FF14 助手 v2.5.0 运行诊断",
             f"调度器 · {'运行中' if active else '未运行'}",
             f"提醒类型 {len(reminder_types(self.config))} 种 · 有效目标 {valid} · 跳过 {len(issues)}",
         ]

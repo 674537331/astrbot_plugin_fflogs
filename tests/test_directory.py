@@ -42,7 +42,7 @@ def test_filters_keep_local_names_and_separate_identical_boss_names():
         return [e.fight.encounter for e in directory.select(entries, key)]
 
     assert ids("黑猫") == ids("M1S") == [93]
-    assert ids("神兵绝") == ids("UWU") == [1061, 1074]
+    assert ids("神兵绝") == ids("UWU") == [1042, 1048, 1061, 1074]
     assert set(ids("M12S")) == {104, 105}
     assert ids("M12SP1") == [104]
     assert ids("4人") == [1200]

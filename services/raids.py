@@ -32,7 +32,12 @@ GROUPS = {
     OLD: ("6.x零式", "万魔殿"),
 }
 SIDE = (CRITERION, ADVANCED, QUANTUM)
-ULT_KEYS = {76: "u_dmu", 65: "u_fru", 59: "u_7x_legacy", 53: "u_5x", 45: "u_4x", 43: "u_3x"}
+# Legacy encounters were given new IDs in each expansion. Keep old query aliases stable.
+ULT_KEYS = {
+    19: "u_sb_ucob", 23: "u_sb_uwu", 30: "u_shb_legacy", 32: "u_shb_tea",
+    43: "u_3x", 45: "u_4x", 53: "u_5x", 59: "u_7x_legacy", 65: "u_fru", 76: "u_dmu",
+}
+ULT_VERSIONS = {19: 4, 23: 4, 30: 5, 32: 5, 43: 6, 45: 6, 53: 6, 59: 7, 65: 7, 76: 7}
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,11 @@ class Fight:
     aliases: tuple[str, ...] = ()
     savage: bool = False
     ranking_difficulty: int | None = None
+    ultimate: bool = False
+
+    @property
+    def is_ultimate(self):
+        return self.group == ULTIMATE or self.ultimate
 
     @property
     def difficulty(self):
@@ -57,7 +67,9 @@ class Fight:
             return f"s{self.zone}"
         if self.difficulty is not None:
             return f"z{self.zone}_d{self.difficulty}"
-        return ULT_KEYS.get(self.zone, f"z{self.zone}")
+        if self.is_ultimate:
+            return ULT_KEYS.get(self.zone, f"u_zone{self.zone}")
+        return f"z{self.zone}"
 
 
 def savage():
@@ -94,14 +106,20 @@ FIGHTS = [
     Fight("绝伊甸", 65, 1079, ULTIMATE, ("FRU", "绝光暗", "光暗未来绝境战", "光暗未来")),
     *[
         Fight(name, z, e, ULTIMATE, aliases)
-        for name, aliases, orig, legacy in (
-            ("绝欧", ("TOP", "欧米茄绝境验证战"), (53, 1068), 1077),
-            ("绝龙诗", ("DSR", "幻想龙诗绝境战"), (45, 1065), 1076),
-            ("绝亚", ("TEA", "亚历山大绝境战"), (43, 1062), 1075),
-            ("绝神兵", ("UWU", "究极神兵绝境战", "神兵绝"), (43, 1061), 1074),
-            ("绝巴哈", ("UCOB", "巴哈姆特绝境战"), (43, 1060), 1073),
+        for name, aliases, editions in (
+            ("绝欧", ("TOP", "欧米茄绝境验证战"), ((53, 1068), (59, 1077))),
+            ("绝龙诗", ("DSR", "幻想龙诗绝境战"), ((45, 1065), (59, 1076))),
+            ("绝亚", ("TEA", "亚历山大绝境战"), ((32, 1050), (43, 1062), (59, 1075))),
+            (
+                "绝神兵", ("UWU", "究极神兵绝境战", "神兵绝"),
+                ((23, 1042), (30, 1048), (43, 1061), (59, 1074)),
+            ),
+            (
+                "绝巴哈", ("UCOB", "巴哈姆特绝境战"),
+                ((19, 1039), (30, 1047), (43, 1060), (59, 1073)),
+            ),
         )
-        for z, e in (orig, (59, legacy))
+        for z, e in editions
     ],
     Fight(
         "极艳翼蛇鸟", 58, 1071, EXTREME, ("极鸟", "极蛇鸟", "艳翼蛇鸟歼殛战", "Valigarmanda", "EX1")
