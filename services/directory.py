@@ -34,6 +34,24 @@ VERSIONS = {normalize(s): n for n, names in TITLES.items() for s in names}
 # Fallback only. Old ultimates have separate original and legacy ranking zones.
 LEGACY = {43: 4, 45: 6, 53: 6, 59: 7, 44: 6, 49: 6, 54: 6}
 PAGE_SIZE = 12
+SIZE_FILTER = re.compile(r"(\d{1,3})人(?:本)?")
+# Only generic category names span expansions. Keep tier and duty aliases specific.
+CATEGORY_ALIASES = {
+    normalize(alias): kind
+    for kind, aliases in (
+        ("绝本", (*raids.GROUPS[raids.ULTIMATE], "绝境战")),
+        ("零式", ("savage",)),
+        ("极神", raids.GROUPS[raids.EXTREME]),
+        ("幻巧", raids.GROUPS[raids.UNREAL]),
+        ("异闻", ("criterion",)),
+        ("诛灭", raids.GROUPS[raids.CHAOTIC]),
+    )
+    for alias in aliases
+}
+
+
+def browse_only(key):
+    return key == "其他" or SIZE_FILTER.fullmatch(key) is not None
 
 
 @dataclass(frozen=True)
@@ -107,8 +125,10 @@ def build(expansions):
                     kind = category(f)
                 else:
                     group = f"{heading(title)} · {label}"
-                    f = Fight(name, zid, eid, group, savage=savage)
                     kind = classify(label, name, difficulties, savage)
+                    f = Fight(name, zid, eid, group, savage=savage and kind == "零式")
+                if kind == "异闻":
+                    f = replace(f, ranking_difficulty=criterion_difficulty(difficulties))
                 rows[key] = Entry(f, title, label, sizes, kind)
     if not rows:
         raise ValueError("no usable FFLogs encounters")
@@ -126,20 +146,34 @@ def build(expansions):
     return list(rows.values())
 
 
+def criterion_difficulty(difficulties):
+    # Omitting difficulty selects the highest difficulty, including Criterion Savage.
+    choices = {d["id"]: (d.get("name") or "").casefold()
+               for d in difficulties if valid_id(d.get("id"))}
+    if len(choices) < 2:
+        return None
+    for did, title in choices.items():
+        if any(s in title for s in ("criterion", "异闻", "異聞")) and not any(
+            s in title for s in ("savage", "零式")
+        ):
+            return did
+    return 100 if 100 in choices and 101 in choices else None
+
+
 def classify(label, name, difficulties, savage):
-    if savage:
-        return "零式"
     text = " ".join([label, name, *(d.get("name") or "" for d in difficulties)]).casefold()
     for group, words in (
+        ("异闻", ("criterion", "异闻", "異聞", "another sil'dihn subterrane",
+                "another mount rokkon", "another aloalo island")),
         ("绝本", ("ultimate", "绝境", "絕境")),
-        ("零式", ("savage", "零式")),
         ("幻巧", ("unreal", "幻巧")),
         ("极神", ("extreme", "极神", "极讨伐", "极蛮神")),
-        ("异闻", ("criterion", "异闻", "異聞")),
         ("诛灭", ("chaotic", "诛灭")),
     ):
         if any(word in text for word in words):
             return group
+    if savage or "savage" in text or "零式" in text:
+        return "零式"
     return "其他"
 
 
@@ -159,13 +193,10 @@ def select(entries, query):
     by_version = [e for e in entries if matches_version(e, key)]
     if by_version:
         return by_version
-    size = re.fullmatch(r"(\d{1,3})人(?:本)?", key)
+    size = SIZE_FILTER.fullmatch(key)
     if size:
         return [e for e in entries if int(size[1]) in e.sizes]
-    if key in ("绝", "绝境战", "ultimate"):
-        key = "绝本"
-    if key == "savage":
-        key = "零式"
+    key = CATEGORY_ALIASES.get(key, key)
     by_kind = [e for e in entries if normalize(e.kind) == key]
     if by_kind:
         return by_kind
@@ -185,9 +216,9 @@ def render(entries, argument):
     if not query:
         groups = {}
         for entry in entries:
-            groups.setdefault(heading(entry.expansion), Counter())[entry.kind] += 1
+            groups.setdefault((version(entry.expansion) or 0, heading(entry.expansion)), Counter())[entry.kind] += 1
         lines = ["📚 FFLogs 副本目录 · 按战斗条目统计"]
-        for title, counts in sorted(groups.items(), reverse=True):
+        for (_, title), counts in sorted(groups.items(), reverse=True):
             lines.append(title + "  " + "、".join(f"{k} {n}" for k, n in counts.items()))
         lines.append("用法：/ff14 副本 7.x、绝本、零式、8人或分区名")
         return "\n".join(lines)
@@ -206,7 +237,9 @@ def render(entries, argument):
         if title != last:
             lines.append(f"【{title}】")
             last = title
-        lines.append(f"{f.zone}/{f.encounter}  {f.name}")
+        identifier = f"{f.zone}/{f.encounter}"
+        name = f.name.removesuffix(f" [{identifier}]")
+        lines.append(f"{identifier}  {name}")
     lines.append("查战绩：/ff14 logs 角色名 服务器 副本名或分区ID/BossID")
     if page < pages:
         lines.append(f"下一页：/ff14 副本 {query} #{page + 1}")

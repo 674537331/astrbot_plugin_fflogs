@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 from astrbot.api import logger
 
 from . import directory, raids
@@ -175,9 +176,12 @@ class FFLogsService:
         try:
             cached = await asyncio.to_thread(self._snapshot.read, {})
             stamp = cached["saved_at"]
-            age = time.time() - stamp
-            if cached.get("schema") != 1 or not 0 <= age or stamp <= 0:
+            now = time.time()
+            if cached.get("schema") != 1 or type(stamp) not in (int, float):
                 return
+            if not 0 < stamp <= now + 300:
+                return
+            age = max(0.0, now - stamp)
             self._entries = directory.build(cached["expansions"])
             self._saved_at = stamp
             if age < 21600:
@@ -199,6 +203,10 @@ class FFLogsService:
                     raise FFLogsAPIError("FFLogs directory unavailable")
                 expansions = payload["data"]["worldData"]["expansions"]
                 entries = directory.build(expansions)
+            except FFLogsConfigurationError:
+                # Config changes should be effective immediately, with no retry cooldown.
+                self._directory_ok = False
+                raise
             except Exception as exc:
                 self._directory_ok = False
                 self._directory_at = time.monotonic() + 120
@@ -226,25 +234,36 @@ class FFLogsService:
         return "\n⚠️ FFLogs 目录暂不可用，仅显示内置副本。请检查 API 凭据或稍后重试。"
 
     async def list_duties(self, argument: str = "") -> str:
-        await self._load_directory()
+        try:
+            await self._load_directory()
+        except FFLogsConfigurationError:
+            pass  # The browser can still show the cached or built-in catalogue.
         return directory.render(self._entries, argument) + self._directory_notice()
 
     async def _fetch_character(self, character_name, server_name, fights):
         variables = {"name": character_name, "server": server_name, "region": "CN"}
         zones = zone_rankings(fights)
         combined = {}
+        has_batch = False
         partial = False
         for offset in range(0, len(zones), 24):
             query = self._build_query(zones[offset : offset + 24])
-            payload = await self._post(query, variables)
+            try:
+                payload = await self._post(query, variables)
+            except (httpx.HTTPError, asyncio.TimeoutError, OSError, FFLogsAPIError):
+                if not has_batch:
+                    raise
+                # Keep earlier batches and stop on transport errors or rate limits.
+                return combined, True
             data = (payload.get("data") or {}).get("characterData") or {}
             if "character" not in data or (payload.get("errors") and not data["character"]):
-                if not combined:
+                if not has_batch:
                     raise FFLogsAPIError("FFLogs 未返回可用战绩")
                 partial = True
                 continue
             if not isinstance(data["character"], dict):
-                return (combined, True) if combined else (None, False)
+                return (combined, True) if has_batch else (None, False)
+            has_batch = True
             combined.update(data["character"])
             partial = partial or bool(payload.get("errors"))
         return combined, partial
@@ -335,17 +354,21 @@ class FFLogsService:
         key = raids.normalize(duty)
         if duty.strip() and not key:
             return "❌ 未识别副本，请用 /ff14 副本 查看目录。"
+        if directory.browse_only(key):
+            return (
+                f"该筛选仅用于浏览。请用 /ff14 副本 {key} 选择战斗，"
+                "再按副本名或分区ID/BossID 查询战绩。"
+            )
         fights = raids.select_fights(FIGHTS, duty)
         use_directory = not fights or not key or key in raids.ALL_7 or raids.group_for(key) in (
             raids.ULTIMATE, *raids.SIDE
         )
         if use_directory:
             await self._load_directory()
-            if not key:
-                # Do not turn the existing default command into an all-expansion request.
-                fights = FIGHTS + [e.fight for e in self._entries if e.fight.group in raids.SIDE]
-            elif raids.group_for(key) in raids.SIDE:
-                fights = raids.select_fights([e.fight for e in self._entries], duty)
+            if not key or key in raids.ALL_7 or raids.group_for(key) in raids.SIDE:
+                # Keep the legacy high-end scope independent of the full browsing catalogue.
+                side = [e.fight for e in self._entries if e.fight.group in raids.SIDE]
+                fights = raids.select_fights(FIGHTS + side, duty)
             else:
                 fights = [e.fight for e in directory.select(self._entries, duty)]
         if not fights:

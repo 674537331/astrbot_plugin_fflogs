@@ -21,7 +21,7 @@ ALL_7 = {"7", "7.0", "7.x", "7x", "金曦之遗辉", "dawntrail"}
 GROUPS = {
     ULTIMATE: ("绝", "绝本", "ultimate"),
     SAVAGE: ("零式", "7.x零式", "阿卡狄亚", "M1S-M12S", "savage"),
-    EXTREME: ("极", "极神", "EX", "极本", "极讨伐"),
+    EXTREME: ("极", "极神", "EX", "极本", "极讨伐", "extreme"),
     UNREAL: ("幻", "幻巧", "幻巧战", "unreal"),
     CHAOTIC: ("诛灭", "混沌", "灭", "chaotic"),
     BLOOD: ("血塔", "两歧塔血之塔", "两歧塔红之塔", "血之塔"),
@@ -43,14 +43,21 @@ class Fight:
     group: str
     aliases: tuple[str, ...] = ()
     savage: bool = False
+    ranking_difficulty: int | None = None
 
     @property
     def difficulty(self):
-        return SAVAGE_DIFFICULTY_ID if self.savage or self.group in (SAVAGE, OLD) else None
+        if self.savage or self.group in (SAVAGE, OLD):
+            return SAVAGE_DIFFICULTY_ID
+        return self.ranking_difficulty
 
     @property
     def key(self):
-        return f"s{self.zone}" if self.difficulty else ULT_KEYS.get(self.zone, f"z{self.zone}")
+        if self.difficulty == SAVAGE_DIFFICULTY_ID:
+            return f"s{self.zone}"
+        if self.difficulty is not None:
+            return f"z{self.zone}_d{self.difficulty}"
+        return ULT_KEYS.get(self.zone, f"z{self.zone}")
 
 
 def savage():
