@@ -1,0 +1,20 @@
+name: Publish v2.4.1
+on:
+  push:
+    branches: [release/v2.4.1]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == '674537331/astrbot_plugin_fflogs'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish verified master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            - 恢复 `/ff14 logs 角色 服务器 7.x` 的查询范围，保留 37 个固定高难条目和可用的异闻、深读、深想。人数筛选和“其他”仅用于副本目录。
+            - 修正异闻与零式的分类和难度选择，统一跨资料片分类别名，修复版本排序和同名首领编号重复显示。
+            - 后续批次超时或接口出错时保留已返回的战绩。缺少凭据时仍可浏览内置目录，补齐配置后可立即重试。修正目录缓存时间校验。
+        run: |
+          gh release create v2.4.1 --repo "$GITHUB_REPOSITORY" --target 2ad1ff8278054e59d128dc3f5a038afbc41264be --title 'FF14 助手 v2.4.1' --notes "$NOTES" --latest
