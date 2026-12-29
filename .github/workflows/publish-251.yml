@@ -1,0 +1,20 @@
+name: Publish v2.5.1
+on:
+  push:
+    branches: [release/v2.5.1]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == '674537331/astrbot_plugin_fflogs'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish verified master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            - FFLogs 返回 429 时，单次共享冷却最长 1 小时，秒数和 HTTP 日期格式的 Retry-After 均生效，避免异常响应长期阻断查询。
+            - 目录缓存有效时，输错副本名会直接提示“未识别副本”。查询有效副本仍遵守限流冷却。
+            - 并发请求延长冷却时，已在等待的请求会在原有 3 秒内补足剩余时间。超过 3 秒直接提示稍后重试，429 最多重试一次。
+        run: |
+          gh release create v2.5.1 --repo "$GITHUB_REPOSITORY" --target 6f3c9b9f11a0437f21c6605fa98ba0c84a69ea94 --title 'FF14 助手 v2.5.1' --notes "$NOTES" --latest
