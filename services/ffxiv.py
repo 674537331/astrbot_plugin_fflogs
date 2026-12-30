@@ -84,7 +84,7 @@ class FFXIVService:
         )
 
     @staticmethod
-    def lowest_world_listings(listings: list[Any]) -> list[dict[str, Any]]:
+    def lowest_world_listings(listings: list[Any], *, only_world="") -> list[dict[str, Any]]:
         """Return one cheapest valid listing per world, then rank globally."""
         names_by_id = {
             entry["worldID"]: entry["worldName"].strip()
@@ -107,7 +107,7 @@ class FFXIVService:
             world = name.strip() if isinstance(name, str) else ""
             if type(world_id) is int and world_id > 0:
                 world = names_by_id.get(world_id) or world or f"服务器 ID {world_id}"
-            if not world:
+            if not world or (only_world and world != only_world):
                 continue
             previous = best.get(world)
             if previous is None or price < previous["pricePerUnit"]:
@@ -128,7 +128,7 @@ class FFXIVService:
             return self.format_prices_choice(items)
         return await self.prices_for_id(*items[0])
 
-    async def prices_for_id(self, item_id: int, real_name: str) -> str:
+    async def prices_for_id(self, item_id: int, real_name: str, *, world="") -> str:
         async with create_http_client(self.config, timeout=15.0) as client:
             # No listings limit: a global top-N listing cap can contain only one world.
             # Request just the necessary fields to keep the regional response small.
@@ -146,19 +146,22 @@ class FFXIVService:
             payload = response.json()
             if not isinstance(payload, dict) or not isinstance(payload.get("listings"), list):
                 raise FFXIVAPIError("invalid Universalis listings response")
-            ranked = self.lowest_world_listings(payload["listings"])
+            ranked = self.lowest_world_listings(payload["listings"], only_world=world)
 
+        if world and not ranked:
+            return f"【{real_name}】{world} 暂无有效在售数据，请核对服务器名。"
         if not ranked:
             return f"💵 【{real_name}】Universalis 暂无有效在售数据。"
 
-        message = [f"💵 【{real_name}】国服最低单价服务器 TOP {len(ranked)}"]
+        heading = f"{world} 最低单价" if world else f"国服最低单价服务器 TOP {len(ranked)}"
+        message = [f"💵 【{real_name}】{heading}"]
         for index, entry in enumerate(ranked, start=1):
             hq_mark = " (HQ)" if entry.get("hq") is True else ""
             message.append(
                 f"{index}. {entry['worldName']}：{entry['pricePerUnit']:,} 金币/件"
                 f" x{entry['quantity']}{hq_mark}",
             )
-        if len(ranked) < PRICE_LIMIT:
+        if not world and len(ranked) < PRICE_LIMIT:
             message.append("当前有效在售数据不足 5 个服务器。")
         message.append(
             "数据来源：Universalis 玩家上传的在售记录，可能滞后；NQ/HQ 混合排序，不含税。"

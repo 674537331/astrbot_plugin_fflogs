@@ -19,7 +19,7 @@
     "type": "object",
     "items": {
       "logs": {
-        "description": "FFLogs查询",
+        "description": "FFLogs 战绩命令、目录和模型工具（角色查询及单场战报复盘）",
         "type": "bool",
         "default": true
       },
@@ -64,7 +64,7 @@
         "default": true
       },
       "wiki_llm_tool": {
-        "description": "FF14资料 LLM Tool（兼容键名）",
+        "description": "ff14_info 的 wiki 资料查询（不影响查价等独立功能）",
         "type": "bool",
         "default": true
       }
