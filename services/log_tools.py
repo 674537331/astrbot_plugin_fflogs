@@ -203,8 +203,8 @@ async def best(req, name, server, fights, metric, spec, suffix):
     job = label(row.get("spec"))
     if not url:
         req.warnings.append("最高分记录没有可用的战报链接，未用其他场次替代。")
-    if len(req.warnings) > before:
-        req.best_incomplete = True
+    if url and len(req.warnings) == before:
+        req.best_fight = fight
     return {**identity(fight), "指标": metric, "最佳分位": pct, "职业": JOB_MAP.get(job, job),
             "数值": number(row, "amount", metric[0] + "DPS") if metric in {"rdps", "ndps", "cdps"}
             else number(row, "amount"), "战报": url,
@@ -252,9 +252,9 @@ async def analyze(req, report="", fight="", mode="", player="", character_name="
             raise LogError("按角色定位时不可覆盖最佳战斗编号。")
         source = await search(req, character_name, server_name, duty, job, metric, "best")
         report = source.get("战报")
-        if not report or req.best_incomplete:
+        if not report or req.best_fight is None:
             return {"定位": source, "提示": "无法确认完整最佳场次，未自动复盘。可指定战报继续。"}
-    result = await analyze_report(req, report, fight, mode, player)
+    result = await analyze_report(req, report, fight, mode, player, expected=req.best_fight)
     if source:
         result["定位"] = source
     return result

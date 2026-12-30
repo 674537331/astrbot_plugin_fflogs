@@ -16,7 +16,7 @@ RATE = {"limitPerHour": 1000, "pointsSpentThisHour": 2, "pointsResetIn": 400}
 META = {"region": {"compactName": "CN"}, "startTime": 1700000000000,
         "archiveStatus": {"isArchived": False, "isAccessible": True}}
 FIGHT = {"id": 4, "encounterID": 1061, "name": "首领", "startTime": 2000, "endTime": 62000,
-         "kill": False, "lastPhase": 2, "bossPercentage": 15.4, "friendlyPlayers": [1, 2]}
+         "kill": False, "inProgress": False, "lastPhase": 2, "bossPercentage": 15.4, "friendlyPlayers": [1, 2]}
 FIGHTS = {
     "fights": [dict(FIGHT, id=2, encounterID=0), FIGHT, dict(FIGHT, id=6, lastPhase=1, startTime=64000,
                endTime=86000, bossPercentage=3), dict(FIGHT, id=7, encounterID=2, kill=True)],
@@ -43,6 +43,16 @@ TABLES = {
 
 def report(value, rate=RATE):
     return {"data": {"reportData": {"report": value}, "rateLimitData": rate}}
+
+
+def savage_clear(encounter=93, **changes):
+    fight = dict(FIGHT, encounterID=encounter, difficulty=101, kill=True, bossPercentage=0)
+    return dict(FIGHTS, fights=[fight | changes])
+
+
+def skills(**changes):
+    return {"casts": {"data": []}, "buffs": {"data": []}, "debuffs": {"data": []},
+            "pots": {"data": []}} | changes
 
 
 class TestReports(unittest.TestCase):
@@ -89,8 +99,84 @@ class TestReports(unittest.TestCase):
         assert boss["最远"]["阶段名"] == "二阶段" and boss["最远"]["场次"] == 4
         assert boss["最后"]["场次"] == 6
         assert "masterData" not in self.service._post.await_args.args[0]
-        result = self.ask(report(META), report(FIGHTS), mode="progress", report=CODE)
+        result = self.ask(report(FIGHTS), mode="progress", report=CODE)
         assert len(result["进度"]) == 2
+
+    def test_progress_refreshes_and_compares_whole_fight_remaining(self):
+        first = dict(FIGHT, fightPercentage=40, bossPercentage=5)
+        second = dict(first, id=8, startTime=66000, endTime=95000, fightPercentage=21, bossPercentage=90)
+        self.ask(report(META), report(dict(FIGHTS, fights=[first])), mode="progress")
+        result = self.ask(report(dict(FIGHTS, fights=[first, second])), mode="progress")
+        assert self.service._post.await_count == 1
+        assert "fights {" in self.service._post.await_args.args[0]
+        assert result["进度"][0]["最远"]["场次"] == 8
+        clear = dict(second, id=9, kill=True, fightPercentage=None)
+        updated = self.ask(report(dict(FIGHTS, fights=[first, second, clear])), mode="progress")
+        assert updated["进度"][0]["最远"]["场次"] == 9
+
+    def test_intermission_does_not_reuse_regular_phase_name(self):
+        fight = dict(FIGHT, lastPhase=1, lastPhaseIsIntermission=True, lastPhaseAsAbsoluteIndex=1)
+        for intermission_id in (1, 2):
+            info = dict(FIGHTS, fights=[fight], phases=[{"encounterID": 1061, "phases": [
+                {"id": 1, "name": "开场", "isIntermission": False},
+                {"id": intermission_id, "name": "首个转场", "isIntermission": True},
+            ]}])
+            self.tools = log_tools.FFLogsTools(self.service)
+            result = self.ask(report(META), report(info), mode="progress")
+            assert "isIntermission" in self.service._post.await_args.args[0]
+            assert result["进度"][0]["最远"]["阶段名"] == "首个转场"
+
+    def test_normal_phase_after_interleaved_transitions(self):
+        stages = [{"id": n, "name": name, "isIntermission": name.startswith("I")}
+                  for n, name in enumerate(("P1", "I1", "P2", "I2", "P3"), 1)]
+        info = dict(FIGHTS, fights=[dict(FIGHT, lastPhase=3, lastPhaseIsIntermission=False)],
+                    phases=[{"encounterID": 1061, "phases": stages}])
+        result = self.ask(report(META), report(info), mode="progress")
+        assert result["进度"][0]["最远"]["阶段名"] == "P3"
+
+    def test_live_reports_refresh_implicit_and_last_fight(self):
+        self.ask(report(META), report(FIGHTS), report(TABLES), fight="last")
+        expires = self.tools.budget.get_report_cache(CODE)["expires_at"]
+        for n, selector in ((9, "last"), (10, "")):
+            new = dict(FIGHT, id=n, startTime=n * 10000, endTime=n * 10000 + 5000)
+            updated = dict(FIGHTS, fights=[*FIGHTS["fights"], new])
+            result = self.ask(report(updated), report(TABLES), report=CODE, fight=selector)
+            assert result["场次"] == n and self.service._post.await_count == 2
+            assert f"fightIDs: [{n}]" in self.service._post.await_args.args[0]
+            assert self.tools.budget.get_report_cache(CODE)["expires_at"] == expires
+
+    def test_in_progress_fight_is_not_cached_as_finished_or_counted_as_wipe(self):
+        live = dict(FIGHTS, fights=[dict(FIGHT, inProgress=True)])
+        result = self.ask(report(META), report(live), mode="progress")
+        assert result["进度"][0]["团灭"] == 0
+        result = self.ask(report(live), report(TABLES))
+        assert result["进行中"] and "通关" not in result and result["警告"]
+        result = self.ask(report(FIGHTS), report(TABLES))
+        assert not result["进行中"] and self.service._post.await_count == 2
+
+    def test_roster_recovers_from_fight_details_only(self):
+        info = dict(FIGHTS, fights=[dict(FIGHT, friendlyPlayers=None)])
+        details = {"details": TABLES["details"]}
+        result = self.ask(report(META), report(info), report(details), report(TABLES))
+        assert [m["角色"] for m in result["队员"]] == ["甲"]
+        assert "playerDetails(fightIDs: [4])" in self.service._post.await_args_list[2].args[0]
+        assert "playerDetails" not in self.service._post.await_args.args[0]
+        rejected = self.ask(report(details), mode="skills", player="丙")
+        assert "错误" in rejected and self.service._post.await_count == 1
+
+    def test_unknown_roster_never_assigns_zeroes_to_substitutes(self):
+        info = dict(FIGHTS, fights=[dict(FIGHT, friendlyPlayers=None)])
+        result = self.ask(report(META), report(info), report({"details": None}), mode="skills", player="丙")
+        assert "关键技能" not in result and "队员" not in result
+        assert "参战名单" in str(result["警告"]) and self.service._post.await_count == 3
+
+    def test_fight_details_can_recover_players_without_master_data(self):
+        info = dict(FIGHTS, masterData=None, fights=[dict(FIGHT, friendlyPlayers=[1])])
+        details = {"details": {"data": {"playerDetails": {"healers": [
+            {"id": 1, "name": "甲", "type": "Scholar"}, {"id": 3, "name": "丙", "type": "Scholar"},
+        ]}}}}
+        result = self.ask(report(META), report(info), report(details), report(TABLES))
+        assert [(m["角色"], m["职业"]) for m in result["队员"]] == [("甲", "学者")]
 
     def test_explicit_invalid_fight_and_missing_actor_do_not_switch_targets(self):
         for args in ({"fight": "99"}, {"player": "丙"}):
@@ -216,6 +302,39 @@ class TestReports(unittest.TestCase):
         names = {item["技能"]: item["次数"] for item in result["关键技能"]}
         assert names["野战治疗阵"] == 0 and names["连环计"] == 0 and names["异想的幻光"] == 0
 
+    def test_potion_continuation_is_independent_of_casts(self):
+        pot = {"type": "applybuff", "targetID": 1, "abilityGameID": 1000049, "timestamp": 5000}
+        data = skills(pots={"data": [], "nextPageTimestamp": 4000})
+        result = self.ask(report(META), report(FIGHTS), report(data), report({"page": {"data": []}}),
+                          report({"page": {"data": [pot]}}), mode="skills", player="甲")
+        query = self.service._post.await_args.args[0]
+        assert "abilityID: 1000049" in query and "targetID: 1" in query and "startTime: 4000" in query
+        row = next(r for r in result["关键技能"] if r["技能"] == "爆发药")
+        assert row["次数"] == 1 and row["施放秒"] == [3] and "警告" not in result
+
+    def test_partial_potions_preserve_table_count(self):
+        pot = {"type": "applybuff", "targetID": 1, "abilityGameID": 1000049, "timestamp": 5000}
+        data = skills(pots={"data": [pot], "nextPageTimestamp": 30000},
+                      casts={"data": [{"guid": 1000049, "total": 3}]})
+        result = self.ask(report(META), report(FIGHTS), report(data), report({"page": {"data": []}}),
+                          report({"page": {"data": [], "nextPageTimestamp": 40000}}),
+                          mode="skills", player="甲")
+        row = next(r for r in result["关键技能"] if r["技能"] == "爆发药")
+        assert row["次数"] == 3 and row["施放秒"] == [3]
+        assert "爆发药" in str(result["警告"]) and self.service._post.await_count == 5
+
+    def test_technical_finishes_keep_step_counts_in_cast_order(self):
+        info = dict(FIGHTS, masterData={"actors": [{"id": 1, "name": "甲", "subType": "Dancer"}]})
+        ids = [16004, 16193, 16194, 16195, 16196]
+        events = [{"type": "cast", "sourceID": 1, "ability": {"guid": code}, "timestamp": 3000 + n * 1000}
+                  for n, code in enumerate(ids)]
+        result = self.ask(report(META), report(info), report(skills()), report({"page": {"data": events[::-1]}}),
+                          mode="skills", player="甲")
+        assert all(str(code) in self.service._post.await_args.args[0] for code in ids)
+        row = next(r for r in result["关键技能"] if r["技能"] == "技巧舞步结束")
+        assert row["次数"] == 5 and row["完成步数"] == [0, 1, 2, 3, 4]
+        assert row["施放秒"] == [1, 2, 3, 4, 5]
+
     def test_non_archived_client_auth_report_not_blocked(self):
         client_meta = dict(META, archiveStatus={"isArchived": False, "isAccessible": False})
         result = self.ask(report(client_meta), report(FIGHTS), report(TABLES))
@@ -250,9 +369,23 @@ class TestReports(unittest.TestCase):
     def test_best_report_bridge(self):
         rank = {"rankPercent": 80, "report": {"code": CODE, "fightID": 4}}
         result = self.ask({"data": {"rateLimitData": RATE}}, {"data": {"characterData": {"character": {
-            "r0": {"ranks": [rank]}}}}}, report(META), report(FIGHTS), report(TABLES),
+            "r0": {"ranks": [rank]}}}}}, report(META), report(savage_clear()), report(TABLES),
             character_name="甲", server_name="白银乡", report="", duty="M1S")
         assert result["定位"]["最佳分位"] == 80 and result["场次"] == 4
+
+    def test_best_report_bridge_rejects_wrong_or_unconfirmed_fight_before_tables(self):
+        rank = {"rankPercent": 80, "report": {"code": CODE, "fightID": 4}}
+        for info in (FIGHTS, savage_clear(104), savage_clear(difficulty=100), savage_clear(difficulty=None),
+                     savage_clear(kill=False), savage_clear(kill=None), savage_clear(inProgress=True),
+                     savage_clear(id=7)):
+            self.tools = log_tools.FFLogsTools(self.service)
+            result = self.ask(
+                {"data": {"rateLimitData": RATE}},
+                {"data": {"characterData": {"character": {"r0": {"ranks": [rank]}}}}},
+                report(META), report(info), character_name="甲", server_name="白银乡", report="", duty="M1S",
+            )
+            assert result["定位"]["最佳分位"] == 80 and "未自动复盘" in result["提示"]
+            assert "场次" not in result and self.service._post.await_count == 4
 
     def test_best_report_bridge_ignores_directory_notice_but_stops_on_incomplete_ranks(self):
         rank = {"rankPercent": 88, "report": {"code": CODE, "fightID": 4}}
@@ -262,7 +395,7 @@ class TestReports(unittest.TestCase):
         result = self.ask(
             {"data": {"rateLimitData": RATE}},
             {"data": {"characterData": {"character": {"r0": {"ranks": [rank]}}}}},
-            report(META), report(FIGHTS), report(TABLES),
+            report(META), report(savage_clear(104)), report(TABLES),
             character_name="甲", server_name="白银乡", report="", duty="73/104",
         )
         assert result["场次"] == 4 and result["定位"]["最佳分位"] == 88

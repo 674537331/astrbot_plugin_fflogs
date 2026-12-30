@@ -47,14 +47,22 @@ def identify(actors, row, *, target=False):
     return matches[0] if len(matches) == 1 else None
 
 
-def roster(report, fight):
+def roster(report, fight, details=None):
     all_actors = rows(obj(report.get("masterData")).get("actors"))
     ids = fight.get("friendlyPlayers")
+    participants = {i for i in ids if type(i) is int} if isinstance(ids, list) else set()
+    if details is not None:
+        groups = obj(obj(details).get("data")).get("playerDetails")
+        players = [p for group in obj(groups).values() for p in rows(group) if type(p.get("id")) is int]
+        confirmed = {p["id"] for p in players}
+        participants = participants & confirmed if participants else confirmed
+        # Prefer masterData when present, otherwise keep a named player from
+        # fight-scoped details. A whole-report actor alone never proves attendance.
+        all_actors = [dict(p, subType=p.get("type")) for p in players if label(p.get("name"))] + all_actors
     return {
         a["id"]: {"name": label(a.get("name")), "job": label(a.get("subType")),
                   "server": label(a.get("server"))}
-        for a in all_actors if type(a.get("id")) is int
-        and (not isinstance(ids, list) or a["id"] in ids)
+        for a in all_actors if type(a.get("id")) is int and a["id"] in participants
     }
 
 
@@ -301,9 +309,10 @@ SKILLS = {
     34675: ("星空构想", "Starry Muse", 120, "Pictomancer"),
     36957: ("介毒之术", "Dokumori", 120, "Ninja"),
 }
+FINISH_STEPS = {16004: 0, 16193: 1, 16194: 2, 16195: 3, 16196: 4}
 # Legacy / alternate action IDs that share the same cooldown slot.
 SKILL_ALIASES = {
-    16004: 16196,  # Technical Finish (0-step) -> Quadruple Technical Finish
+    **{code: 16196 for code in FINISH_STEPS if code != 16196},
     2248: 36957,   # Mug (pre-7.0 / synced) -> Dokumori
 }
 TRACKED_CAST_IDS = tuple(sorted((*SKILLS, *SKILL_ALIASES)))
@@ -333,7 +342,7 @@ SKILL_NAMES.update({
     "武装": 7385, "arms up": 7385,
     "圣光幕帘【效果】": 3540,
     "义结金兰：攻击": 7396, "义结金兰：斗气": 7396, "meditative brotherhood": 7396,
-    "技巧舞步": 16196, "四色技巧舞步结束": 16196, "technical step": 16196, "technical finish": 16196,
+    "技巧舞步结束": 16196, "四色技巧舞步结束": 16196, "technical finish": 16196,
     "神秘纹": 24405,
     "星空": 34675,
     "夺取": 36957, "mug": 36957,
@@ -342,8 +351,12 @@ MEDICINE = ("medicated", "tincture", "gemdraught", "potion", "强化药", "宝�
 FOOD = ("well fed", "进食", "食事")
 
 
+def ability_id(row):
+    return number(row, "abilityGameID", "guid") or number(obj(row.get("ability")), "guid", "id")
+
+
 def skill_id(row):
-    code = number(row, "abilityGameID", "guid") or number(obj(row.get("ability")), "guid", "id")
+    code = ability_id(row)
     if code in SKILLS:
         return code
     if code in SKILL_ALIASES:
@@ -358,8 +371,9 @@ def skill_id(row):
     return SKILL_NAMES.get(name)
 
 
-def skill_stats(report, events, actors, selected, start, duration, complete):
+def skill_stats(report, events, actors, selected, start, duration, complete, *, pots, pots_complete):
     counts, times = {}, {}
+    steps = {}
     for cast in table_rows(report.get("casts")):
         key = selected or identify(actors, cast)
         for item in rows(cast.get("abilities")) or ([cast] if selected else []):
@@ -367,7 +381,7 @@ def skill_stats(report, events, actors, selected, start, duration, complete):
             count = number(item, "total", "uses", "count")
             if action and key and count is not None:
                 counts[key, action] = counts.get((key, action), 0) + count
-    for event in [*events, *rows(obj(report.get("pots")).get("data"))]:
+    for event in [*events, *pots]:
         kind = event.get("type")
         action = skill_id(event)
         if kind == "cast":
@@ -384,6 +398,8 @@ def skill_stats(report, events, actors, selected, start, duration, complete):
             if action == "爆发药" and any(abs(sec - prev) <= 2.0 for prev in points):
                 continue
             points.append(sec)
+            if action == 16196:
+                steps.setdefault(key, {})[sec] = FINISH_STEPS.get(ability_id(event))
     for points in times.values():
         points.sort()
     if selected and complete:
@@ -391,7 +407,8 @@ def skill_stats(report, events, actors, selected, start, duration, complete):
             if actors[selected]["job"] in jobs.split():
                 counts.setdefault((selected, action), 0)
     for key, points in times.items():
-        if complete or key not in counts:
+        stream_complete = pots_complete if key[1] == "爆发药" else complete
+        if stream_complete or key not in counts:
             counts[key] = len(points)
     out = []
     for (key, action), uses in counts.items():
@@ -399,6 +416,8 @@ def skill_stats(report, events, actors, selected, start, duration, complete):
         out.append({"角色": actor_name(actors, key), "技能": name, "次数": uses,
                     "施放秒": times.get((key, action), [])[:20], "冷却秒": recast or None,
                     "理论上限": int((duration - 1) // (1000 * recast)) + 1 if recast else None})
+        if action == 16196 and key in steps:
+            out[-1]["完成步数"] = [steps[key][sec] for sec in out[-1]["施放秒"]]
     buffs, seen_buffs = [], set()
     for field in ("buffs", "food", "debuffs"):
         for row in table_rows(report.get(field), "auras"):

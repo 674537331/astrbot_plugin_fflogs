@@ -10,10 +10,10 @@ INFO = """region { slug compactName name } startTime
     archiveStatus { isArchived isAccessible }
 """
 FIGHTS = """fights {
-    id name encounterID difficulty startTime endTime kill friendlyPlayers
+    id name encounterID difficulty startTime endTime kill inProgress friendlyPlayers
     lastPhase lastPhaseAsAbsoluteIndex lastPhaseIsIntermission bossPercentage fightPercentage
 }
-phases { encounterID phases { id name } }
+phases { encounterID phases { id name isIntermission } }
 """
 PLAYERS = 'masterData { actors(type: "Player") { id name server subType } }'
 SECTIONS = {
@@ -97,11 +97,32 @@ def select_fights(report, wanted):
     raise LogError("战报中没有指定编号的首领战斗。")
 
 
+def phase_name(fight, phases):
+    # lastPhase counts normal phases and intermissions separately. Metadata
+    # can instead number the entire chronological sequence.
+    index = fight.get("lastPhase")
+    if type(index) is not int or index < 1:
+        return None
+    sequence = phases.get(fight["encounterID"], [])
+    intermission = fight.get("lastPhaseIsIntermission")
+    if isinstance(intermission, bool):
+        sequence = [p for p in sequence if bool(p.get("isIntermission")) == intermission]
+        # Full ordered metadata is unambiguous even when phase IDs are
+        # absolute (e.g. P1, I1, P2, I2, P3 have IDs 1..5).
+        if index <= len(sequence):
+            return label(sequence[index - 1].get("name"))
+    matches = [p for p in sequence if p.get("id") == index]
+    if len(matches) == 1:
+        return label(matches[0].get("name"))
+    return None
+
+
 def describe(fight, phases):
     phase = fight.get("lastPhase")
-    return {"场次": fight["id"], "首领": label(fight.get("name")), "通关": fight.get("kill"),
+    return {"场次": fight["id"], "首领": label(fight.get("name")),
+            "进行中": fight.get("inProgress"), "通关": None if fight.get("inProgress") else fight.get("kill"),
             "时长秒": (fight["endTime"] - fight["startTime"]) / 1000, "阶段": phase,
-            "阶段名": phases.get((fight["encounterID"], phase)), "转场": fight.get("lastPhaseIsIntermission"),
+            "阶段名": phase_name(fight, phases), "转场": fight.get("lastPhaseIsIntermission"),
             "Boss剩余%": number(fight, "bossPercentage"), "fightPercentage": number(fight, "fightPercentage")}
 
 
@@ -110,30 +131,40 @@ def progress(fights, phases):
     for f in fights:
         groups.setdefault((f["encounterID"], f.get("difficulty")), []).append(f)
 
-    def key(f):
+    def fallback(f):
         index = number(f, "lastPhaseAsAbsoluteIndex", "lastPhase")
         hp = number(f, "bossPercentage")
-        return (f.get("kill") is True, index if index is not None else -1,
+        return (index if index is not None else -1,
                 -(hp if hp is not None else 101), f["endTime"] - f["startTime"])
 
     result = []
     for (eid, difficulty), attempts in groups.items():
+        clears = [f for f in attempts if f.get("kill") is True and not f.get("inProgress")]
+        # Compare whole-fight remaining percentages only on a common scale.
+        # A boss HP percentage may reset between phases and is not interchangeable.
+        if clears:
+            best = clears[-1]
+        elif all(number(f, "fightPercentage") is not None for f in attempts):
+            best = max(attempts, key=lambda f: (-f["fightPercentage"], fallback(f)))
+        else:
+            best = max(attempts, key=fallback)
         result.append({"首领ID": eid, "难度": difficulty, "尝试": len(attempts),
-                       "团灭": sum(f.get("kill") is False for f in attempts),
-                       "通关": sum(f.get("kill") is True for f in attempts),
-                       "最远": describe(max(attempts, key=key), phases),
+                       "团灭": sum(f.get("kill") is False and not f.get("inProgress") for f in attempts),
+                       "通关": len(clears),
+                       "最远": describe(best, phases),
                        "最后": describe(attempts[-1], phases)})
-    return {"进度": result, "依据": "只统计此战报，按首领和难度分组。优先通关，再按阶段顺序、"
-            "阶段内剩余血量和时长估计。多目标或回血机制下仅供参考。"}
+    return {"进度": result, "依据": "按首领和难度分组。优先通关，再比较整场剩余比例 fightPercentage（越低越远）。"
+            "组内比例缺失或相同时按阶段、首领剩余血量和时长估计。进行中的场次不计入团灭。"}
 
 
-def selection(mode, ids, selected):
+def selection(mode, ids, selected, *, include_details=True):
     fields = []
     if mode in {"overview", "healing"}:
         fields.append(f"rankings(fightIDs: {ids}, playerMetric: rdps)")
         if mode == "healing":
             fields.append(f"hpsRankings: rankings(fightIDs: {ids}, playerMetric: hps)")
-        fields.append(f"details: playerDetails(fightIDs: {ids})")
+        if include_details:
+            fields.append(f"details: playerDetails(fightIDs: {ids})")
     for alias, kind in SECTIONS[mode].items():
         extra = ""
         if mode == "skills" and selected:
@@ -176,26 +207,32 @@ def event_field(
 
 async def events(
     req, code, fight, kind, extra="", pages=1, *,
-    limit=5000, include_resources=False, filter_expression="",
+    limit=5000, include_resources=False, filter_expression="", first_page=None,
 ):
     data = []
     start = fight["startTime"]
-    for _ in range(pages):
-        fields = event_field(
-            "page", kind, fight["id"], start, fight["endTime"], extra, limit,
-            include_resources=include_resources, filter_expression=filter_expression,
-        )
-        page = obj((await get_report(req, code, fields, optional=True)).get("page"))
+    for i in range(pages):
+        if i == 0 and first_page is not None:
+            page = first_page
+        else:
+            fields = event_field(
+                "page", kind, fight["id"], start, fight["endTime"], extra, limit,
+                include_resources=include_resources, filter_expression=filter_expression,
+            )
+            page = obj((await get_report(req, code, fields, optional=True)).get("page"))
         if not isinstance(page.get("data"), list):
             break
         data.extend(rows(page["data"]))
         next_start = number(page, "nextPageTimestamp")
-        if next_start is None or next_start >= fight["endTime"]:
+        if page.get("nextPageTimestamp") is None:
             return data, True
-        if next_start <= start:
+        if next_start is None or next_start <= start or next_start > fight["endTime"]:
             break
         start = next_start
-    req.warnings.append(f"{kind} 事件不完整，次数只代表已读取部分。")
+    if kind == "Buffs":
+        req.warnings.append("爆发药事件不完整，优先保留汇总表次数，时间仅列出已读取部分。")
+    else:
+        req.warnings.append(f"{kind} 事件不完整，次数只代表已读取部分。")
     return data, False
 
 
@@ -254,11 +291,7 @@ async def review_death(req, code, fight, deaths, selected, actors):
                   "首死和最后一击不能单独证明团灭原因。"}
 
 
-async def analyze_report(req, report, fight="", mode="", player=""):
-    code, wanted = parse_report(report, fight.strip())
-    mode = mode.strip().lower() or "overview"
-    if mode not in SECTIONS:
-        raise LogError("mode 仅支持 overview、progress、deaths、healing、skills。")
+async def report_info(req, code, wanted, need_players):
     cached = req.budget.get_report_cache(code)
     meta = cached.get("meta") if cached else None
     if meta is None:
@@ -271,24 +304,38 @@ async def analyze_report(req, report, fight="", mode="", player=""):
             raise LogError("仅支持可确认属于国服的战报。")
         req.budget.put_report_cache(code, meta=meta)
     await req.preflight()
-    need_players = mode != "progress"
     cached = req.budget.get_report_cache(code)
-    info = cached.get("info") if cached and (not need_players or cached.get("has_players")) else None
-    from_cache = info is not None
-    if info is None:
+    # Only an explicitly requested, completed fight is stable. A new pull may
+    # change both the last fight and progress for an already known boss.
+    info = cached.get("info") if cached and need_players and type(wanted) is int else None
+    if not info or not any(f.get("id") == wanted and f.get("inProgress") is False
+                           for f in rows(info.get("fights"))):
         info = await get_report(req, code, FIGHTS + (PLAYERS if need_players else ""))
-        req.budget.put_report_cache(code, info=info, has_players=need_players)
+        if need_players and obj(info.get("masterData")).get("actors"):
+            req.budget.put_report_cache(code, info=info)
+    return meta, info
+
+
+async def analyze_report(req, report, fight="", mode="", player="", *, expected=None):
+    code, wanted = parse_report(report, fight.strip())
+    mode = mode.strip().lower() or "overview"
+    if mode not in SECTIONS:
+        raise LogError("mode 仅支持 overview、progress、deaths、healing、skills。")
+    meta, info = await report_info(req, code, wanted, need_players=mode != "progress")
     try:
         fights, chosen = select_fights(info, wanted)
     except LogError:
-        if not from_cache or type(wanted) is not int:
-            raise
-        # A live report may have uploaded a newer fight after caching.
-        info = await get_report(req, code, FIGHTS + (PLAYERS if need_players else ""))
-        req.budget.put_report_cache(code, info=info, has_players=need_players)
-        fights, chosen = select_fights(info, wanted)
-    phases = {(group.get("encounterID"), phase.get("id")): label(phase.get("name"))
-              for group in rows(info.get("phases")) for phase in rows(group.get("phases"))}
+        if expected is not None:
+            return {"提示": "战报中未找到最佳成绩对应的场次，未自动复盘。"}
+        raise
+    if expected is not None:
+        if chosen["encounterID"] != expected.encounter:
+            return {"提示": "战报首领与最佳成绩不符，未自动复盘。"}
+        if expected.difficulty is not None and chosen.get("difficulty") != expected.difficulty:
+            return {"提示": "无法确认战报难度与最佳成绩一致，未自动复盘。"}
+        if chosen.get("kill") is not True or chosen.get("inProgress"):
+            return {"提示": "无法确认最佳成绩对应的场次已通关，未自动复盘。"}
+    phases = {group.get("encounterID"): rows(group.get("phases")) for group in rows(info.get("phases"))}
     result = {"战报开始": timestamp(meta.get("startTime")), "战报": link(code), "模式": mode}
     if mode == "progress":
         if wanted:
@@ -300,17 +347,28 @@ async def analyze_report(req, report, fight="", mode="", player=""):
     fid = chosen["id"]
     start, end = chosen["startTime"], chosen["endTime"]
     duration = end - start
-    actors = tables.roster(info, chosen)
-    selected = tables.select_actor(actors, player.strip())
     result.update(describe(chosen, phases))
     result["战报"] = link(code, fid)
     if not wanted:
         result["选择"] = "未指定场次，取最后一场首领战斗"
+    if chosen.get("inProgress"):
+        req.warnings.append("本场尚未上传完毕，数据仅反映当前进度。")
+    actors = tables.roster(info, chosen)
+    details = None
     if not actors:
-        req.warnings.append("参战名单缺失，无法可靠关联个人数据。")
-    data = await get_report(req, code, selection(mode, [fid], selected), optional=True)
+        fallback = await get_report(req, code, f"details: playerDetails(fightIDs: [{fid}])", optional=True)
+        details = fallback.get("details")
+        actors = tables.roster(info, chosen, details)
+        if not actors:
+            req.warnings.append("无法确认本场参战名单，已跳过个人统计。")
+            return result
+    selected = tables.select_actor(actors, player.strip())
+    fields = selection(mode, [fid], selected, include_details=details is None)
+    data = await get_report(req, code, fields, optional=True)
     if not data:
         return result
+    if details is not None:
+        data = {**data, "details": details}
     for field, kind in SECTIONS[mode].items():
         if obj(data.get(field)).get("data") is None:
             req.warnings.append(f"{kind} 表不可用。")
@@ -319,7 +377,14 @@ async def analyze_report(req, report, fight="", mode="", player=""):
         casts, complete = await events(
             req, code, chosen, "Casts", extra, pages=2, filter_expression=CAST_FILTER
         )
-        result.update(tables.skill_stats(data, casts, actors, selected, start, duration, complete))
+        potion_filter = f", abilityID: {tables.POTION_STATUS_ID}"
+        if selected:
+            potion_filter += f", targetID: {selected}"
+        pots, pots_complete = await events(
+            req, code, chosen, "Buffs", potion_filter, pages=2, limit=200, first_page=obj(data.get("pots")),
+        )
+        result.update(tables.skill_stats(data, casts, actors, selected, start, duration, complete,
+                                         pots=pots, pots_complete=pots_complete))
         return result
 
     deaths = tables.death_rows(data.get("deaths"), actors, start)

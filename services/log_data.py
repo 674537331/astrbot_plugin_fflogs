@@ -137,9 +137,9 @@ class Budget:
         now = time.monotonic()
         for key in [k for k, v in self._report_cache.items() if v["expires_at"] <= now]:
             del self._report_cache[key]
-        entry = self._report_cache.get(code) or {}
+        # Refreshing live fights must not keep the access/region check alive forever.
+        entry = self._report_cache.get(code) or {"expires_at": now + REPORT_CACHE_TTL}
         entry.update(updates)
-        entry["expires_at"] = now + REPORT_CACHE_TTL
         self._report_cache[code] = entry
         self._report_cache.move_to_end(code)
         while len(self._report_cache) > REPORT_CACHE_MAX:
@@ -151,7 +151,7 @@ class Request:
         self.budget = budget
         self.warnings = []
         self.calls = 0
-        self.best_incomplete = False
+        self.best_fight = None
 
     async def _post_with_quota_fallback(self, query, variables):
         try:
