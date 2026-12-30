@@ -60,7 +60,7 @@ def test_v2_routes_and_wiki_tool_are_declared():
                         tool_names.add(keyword.value.value)
 
     assert {"ff14", "ff14helps", "fflogs"} == command_names
-    assert {"search_fflogs", "analyze_fflogs", "search_ff14_wiki"} == tool_names
+    assert {"ff14_logs", "ff14_info"} == tool_names
 
 
 def test_config_schema_and_metadata_version():

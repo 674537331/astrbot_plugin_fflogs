@@ -209,15 +209,24 @@ def team(report, actors, seconds, deaths, counts, mp):
     damage = {identify(actors, r): number(r, "total", "amount")
               for r in table_rows(report.get("damage"))}
     died = Counter(d["编号"] for d in deaths)
+    healers = [k for k, a in actors.items() if a["job"] in HEALERS]
+    total = None
+    if len(healers) == 2 and all(heals.get(k, {}).get("有效治疗") is not None for k in healers):
+        total = sum(heals[k]["有效治疗"] for k in healers)
     members = []
     for key, actor in actors.items():
         job = actor["job"]
+        role = "H" if job in HEALERS else "T" if job in TANKS.split() else "D"
+        amount = damage.get(key)
         members.append({
+            "职能": role, "DPS": amount / seconds if amount is not None and seconds else None,
+            "双奶有效治疗占比%": 100 * heals[key]["有效治疗"] / total if total and role == "H" else None,
             "编号": key, "角色": actor["name"], "职业": JOB_MAP.get(job, job),
-            "伤害": damage.get(key), **rankings.get(key, {}), **heals.get(key, {}),
+            **rankings.get(key, {}), **(heals.get(key, {}) if role == "H" else {}),
             "死亡次数": died[key] if obj(report.get("deaths")).get("data") is not None else None,
             "减益次数": dict(counts[key]) if key in counts else None, **mp.get(key, {}),
         })
+    members.sort(key=lambda row: "THD".index(row["职能"]))
     return members, pairs
 
 
@@ -243,8 +252,9 @@ def death_rows(table, actors, start):
     return sorted(result, key=lambda d: d["_time"])
 
 
-def death_history(events, target, when, start, actors=None):
-    lines = []
+def _settled(events, target, when, start):
+    """Match a snapshot to at most one settlement, never collapse actual multi-hits."""
+    actual, snapshots = [], []
     for event in events:
         at = number(event, "timestamp", "time")
         if at is None or not max(start, when - 8000) <= at <= when:
@@ -252,8 +262,47 @@ def death_history(events, target, when, start, actors=None):
         if target and event.get("targetID") not in (None, target):
             continue
         kind = event.get("type")
-        if kind not in ("damage", "heal", "absorbed", "absorb", "calculateddamage", "calculatedheal"):
-            continue
+        if kind in ("damage", "heal", "absorbed", "absorb"):
+            actual.append(event)
+        elif kind in ("calculateddamage", "calculatedheal"):
+            snapshots.append(event)
+
+    unmatched = set(range(len(actual)))
+    for snap in snapshots:
+        kind = snap["type"].removeprefix("calculated")
+        ts = number(snap, "timestamp", "time")
+        matches = []
+        for i in unmatched:
+            event = actual[i]
+            if event["type"] != kind or event.get("sourceID") != snap.get("sourceID"):
+                continue
+            delta = abs(number(event, "timestamp", "time") - ts)
+            if event.get("targetID", target) != snap.get("targetID", target):
+                continue
+            if snap.get("packetID") is not None and event.get("packetID") is not None:
+                if snap["packetID"] != event["packetID"]:
+                    continue
+            elif (ability_id(snap) or ability(snap)) != (ability_id(event) or ability(event)):
+                continue
+            elif delta and (delta > 2000 or snap.get("amount") != event.get("amount")):
+                continue
+            matches.append((delta, i))
+        if matches:
+            _, index = min(matches)
+            unmatched.remove(index)
+            # Preserve damage fields available only on the snapshot, never its HP.
+            event = actual[index]
+            actual[index] = {**{k: snap[k] for k in ("unmitigatedAmount", "absorbed") if k in snap}, **event}
+        else:
+            actual.append(snap)
+    return actual
+
+
+def death_history(events, target, when, start, actors=None):
+    lines = []
+    for event in _settled(events, target, when, start):
+        at = number(event, "timestamp", "time")
+        kind = event["type"]
         info = obj(event.get("targetResources"))
         source = label(obj(event.get("source")).get("name") or event.get("sourceName"))
         if not source and actors:
@@ -266,7 +315,44 @@ def death_history(events, target, when, start, actors=None):
                       "生命": number(info, "hitPoints", "hp") if info else number(event, "hitPoints", "hp"),
                       "最大生命": number(info, "maxHitPoints", "maxHP"),
                       "来源": source})
-    return sorted(lines, key=lambda r: r["距死亡秒"])[-24:]
+    return sorted(lines, key=lambda r: r["距死亡秒"])
+
+
+def death_summary(history, cause):
+    """Summarize all observed rows before trimming the displayed timeline."""
+    damage = [r for r in history if r["事件"] in {"damage", "calculateddamage"}]
+    heals = [r for r in history if r["事件"] in {"heal", "calculatedheal"}]
+    absorbs = [r for r in history if r["事件"] in {"absorb", "absorbed"}]
+    summary = {}
+    for key, group, field in (("承伤", damage, "数值"), ("有效治疗", heals, "数值"),
+                              ("护盾吸收", damage, "吸收")):
+        values = [r[field] for r in group if r[field] is not None]
+        if key == "护盾吸收" and not any(values) and absorbs:
+            values = [r["数值"] for r in absorbs if r["数值"] is not None]
+        if values:
+            summary[key] = sum(values)
+    if any(r["事件"].startswith("calculated") for r in history):
+        summary["含快照回退"] = True
+    if len(history) > 24:
+        summary["仅展示末条数"] = 24
+    if not damage:
+        return summary
+    hit = damage[-1]
+    if (hit["事件"] != "damage" or hit["距死亡秒"] < -1
+            or not (hit["溢出"] or (cause and hit["技能"] == cause))):
+        return summary
+    before = next((r for r in reversed(history) if r["距死亡秒"] < hit["距死亡秒"]
+                   and r["生命"] is not None and r["最大生命"] and r["事件"] in ("damage", "heal")), None)
+    if before:
+        summary["末击前采样血量%"] = before["生命"] * 100 / before["最大生命"]
+        summary["采样距死亡秒"] = before["距死亡秒"]
+    # FFLogs amount excludes overkill. Restore it before estimating mitigation.
+    raw = hit["未减伤"]
+    if raw and all(hit[k] is not None for k in ("数值", "吸收", "溢出")):
+        taken = hit["数值"] + hit["吸收"] + hit["溢出"]
+        if taken <= raw:
+            summary["末击估算减伤%"] = (raw - taken) * 100 / raw
+    return summary
 
 
 # PvE base recasts are an upper-bound reference, not evidence of a missed use.
@@ -371,7 +457,21 @@ def skill_id(row):
     return SKILL_NAMES.get(name)
 
 
-def skill_stats(report, events, actors, selected, start, duration, complete, *, pots, pots_complete):
+RAID_BUFFS = {7436, 16552, 3557, 7396, 118, 25785, 16196, 7520, 24405, 25801, 34675, 36957}
+
+
+def resolve_skill(value):
+    if not value.strip():
+        return None
+    key = value.strip().lower()
+    action = {"土阵": 188, "罩子": 188, "药": "爆发药", "食物": "食物",
+              "技巧舞步": 16196, "桑巴": 16012, "疾风": 25868}.get(key) or skill_id({"name": key})
+    if action is None:
+        raise LogError("未收录该技能，请指定关键团减、团辅、食物或爆发药。")
+    return action
+
+
+def skill_stats(report, events, actors, selected, start, duration, complete, *, pots, pots_complete, focus=None):
     counts, times = {}, {}
     steps = {}
     for cast in table_rows(report.get("casts")):
@@ -402,31 +502,41 @@ def skill_stats(report, events, actors, selected, start, duration, complete, *, 
                 steps.setdefault(key, {})[sec] = FINISH_STEPS.get(ability_id(event))
     for points in times.values():
         points.sort()
-    if selected and complete:
-        for action, (_, _, _, jobs) in SKILLS.items():
-            if actors[selected]["job"] in jobs.split():
-                counts.setdefault((selected, action), 0)
+    if complete and (selected or isinstance(focus, int)):
+        for key, actor in actors.items():
+            if selected and selected != key:
+                continue
+            for action, (_, _, _, jobs) in SKILLS.items():
+                if actor["job"] in jobs.split() and (not focus or action == focus):
+                    counts.setdefault((key, action), 0)
     for key, points in times.items():
         stream_complete = pots_complete if key[1] == "爆发药" else complete
         if stream_complete or key not in counts:
             counts[key] = len(points)
     out = []
     for (key, action), uses in counts.items():
+        if focus and action != focus:
+            continue
+        if not uses and not (pots_complete if action == "爆发药" else complete):
+            continue
         name, _, recast, _ = SKILLS.get(action, (action, "", 0, ""))
-        out.append({"角色": actor_name(actors, key), "技能": name, "次数": uses,
+        category = action if isinstance(action, str) else "团辅" if action in RAID_BUFFS else "团减"
+        out.append({"类别": category, "角色": actor_name(actors, key), "技能": name, "次数": uses,
                     "施放秒": times.get((key, action), [])[:20], "冷却秒": recast or None,
                     "理论上限": int((duration - 1) // (1000 * recast)) + 1 if recast else None})
         if action == 16196 and key in steps:
             out[-1]["完成步数"] = [steps[key][sec] for sec in out[-1]["施放秒"]]
+    out.sort(key=lambda r: ({"团减": 0, "团辅": 1}.get(r["类别"], 2), r["技能"], r["角色"]))
     buffs, seen_buffs = [], set()
     for field in ("buffs", "food", "debuffs"):
         for row in table_rows(report.get(field), "auras"):
-            if not skill_id(row):
+            action = skill_id(row)
+            if not action or (focus and action != focus):
                 continue
             uptime = number(row, "totalUptime", "uptime")
             uses = number(row, "totalUses", "uses")
             status_name = ability(row)
-            dedup = (status_name, uses, uptime)
+            dedup = (action, uses, uptime, row.get("targetID"), row.get("sourceID"))
             if dedup in seen_buffs:
                 continue
             seen_buffs.add(dedup)
@@ -434,7 +544,11 @@ def skill_stats(report, events, actors, selected, start, duration, complete, *, 
                           "覆盖秒": uptime / 1000 if uptime is not None else None,
                           "覆盖率%": round(uptime * 100 / duration, 2)
                           if uptime is not None and uptime <= duration else None})
-    return {"关键技能": out, "状态汇总": buffs[:40],
-            "解释": "施放秒相对开怪。状态覆盖为所选目标或全队汇总，非逐次伤害快照。"
-                  "上限仅按基础冷却估算，未考虑等级同步、转场、死亡或留技能，不能据此判定漏减伤。"
-                  "未记录食物或药品不能证明未使用。"}
+    result = {"关键技能": out, "状态汇总": buffs[:40]}
+    if len(buffs) > 40 or any(len(points) > 20 for points in times.values()):
+        result["技能提示"] = "每技能最多列前20次，状态最多40行。"
+    elif not out and not buffs:
+        result["技能提示"] = "未查到对应记录，无法确认是否使用。"
+    elif out:
+        result["技能提示"] = "时间相对开怪，基础冷却上限不代表漏交。"
+    return result

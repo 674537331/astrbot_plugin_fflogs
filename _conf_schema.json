@@ -64,7 +64,7 @@
         "default": true
       },
       "wiki_llm_tool": {
-        "description": "FF14资料 LLM Tool（兼容键名）",
+        "description": "ff14_info 的 wiki 资料查询（不影响查价等独立功能）",
         "type": "bool",
         "default": true
       }

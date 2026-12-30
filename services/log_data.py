@@ -65,27 +65,118 @@ def chinese(report):
                for k in ("slug", "compactName", "name"))
 
 
+def _json(data):
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _clock(seconds):
+    minutes, seconds = divmod(int(seconds + 0.5), 60)
+    return f"{minutes}:{seconds:02d}"
+
+
+_CLOCKS = {"时长秒": "时长", "最快秒": "最快", "施放秒": "施放时间", "秒": "时间",
+           "覆盖秒": "覆盖时长", "死亡秒": "死亡时间"}
+_INTEGER = {"数值", "最佳数值", "合计rDPS", "rDPS", "HPS", "DPS"}
+
+
 def compact(data):
-    if isinstance(data, dict):
-        return {k: compact(v) for k, v in data.items() if v is not None and v != ""}
+    """Format only at the model boundary. Cache and compare unrounded values."""
     if isinstance(data, list):
-        return [compact(i) for i in data]
-    return data
+        items = [compact(i) for i in data]
+        if len(items) >= 3 and all(isinstance(r, dict) for r in items):
+            columns = list(dict.fromkeys(k for r in items for k in r))
+            shared = {}
+            if "副本" in columns:
+                for k in ("分组", "指标", "职业"):
+                    if k in items[0] and all(r.get(k) == items[0][k] for r in items):
+                        shared[k] = items[0][k]
+                        columns.remove(k)
+            table = {**shared, "列": columns, "行": [[r.get(k) for k in columns] for r in items]}
+            if columns and len(_json(table)) < len(_json(items)):
+                return table
+        return items
+    if not isinstance(data, dict):
+        return data
+    out = {}
+    for k, v in data.items():
+        if v is None or v == "" or (k in {"进行中", "转场"} and v is False):
+            continue
+        if k in {"Boss剩余%", "fightPercentage"} and data.get("通关") and v == 0:
+            continue
+        if k == "施放秒":
+            v = [_clock(t) for t in v]
+            k = _CLOCKS[k]
+        elif type(v) in (int, float):
+            if k in _CLOCKS:
+                k, v = _CLOCKS[k], _clock(v)
+            elif k in _INTEGER:
+                v = round(v)
+            elif k.endswith(("分位", "%")) or k == "fightPercentage":
+                v = round(v, 1)
+        else:
+            v = compact(v)
+        if v != [] and v != {}:
+            out[k] = v
+    return out
 
 
 def encode(data):
-    """Trim whole rows, never return broken JSON or arbitrarily long event lists."""
+    """Trim whole rows, not column headers, warnings or individual cells."""
     result = compact(data)
     while True:
-        text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        text = _json(result)
         if len(text) <= 14000:
             return text
-        lists = [v for v in result.values() if isinstance(v, list) and len(v) > 1]
-        if not lists:
-            return json.dumps({"错误": "结果太长，请指定单个副本、角色或分析项目。"}, ensure_ascii=False)
-        target = max(lists, key=lambda v: len(json.dumps(v, ensure_ascii=False)))
-        del target[-max(1, len(target) // 5):]
+        candidates = []
+        for key, value in result.items():
+            if key == "警告":
+                continue
+            items = value.get("行") if isinstance(value, dict) else value
+            if isinstance(items, list) and len(items) > 1:
+                candidates.append((key, items))
+        if not candidates:
+            return _json({"错误": "结果太长，请指定单个副本、角色或分析项目。"})
+        section, target = max(candidates, key=lambda pair: len(_json(pair[1])))
+        cut = max(1, len(target) // 5)
+        if section == "死前8秒":
+            del target[:cut]
+        else:
+            del target[-cut:]
         result["输出截断"] = True
+
+
+class MemoryCache:
+    """Per-instance LRU for successful public reads, bounded by count and serialized size."""
+
+    def __init__(self, max_entries=256, max_bytes=8 * 1024 * 1024):
+        self.items = OrderedDict()
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self.size = 0
+
+    def _remove(self, key):
+        self.size -= self.items.pop(key)[1]
+
+    def get(self, key):
+        entry = self.items.get(key)
+        if entry is None:
+            return None
+        if entry[0] <= time.monotonic():
+            self._remove(key)
+            return None
+        self.items.move_to_end(key)
+        return entry[2]
+
+    def put(self, key, data, ttl):
+        size = len(_json(data).encode()) + len(str(key).encode())
+        if size > self.max_bytes // 4:
+            return
+        if key in self.items:
+            self._remove(key)
+        self.items[key] = (time.monotonic() + ttl, size, data)
+        self.size += size
+        while self.size > self.max_bytes or len(self.items) > self.max_entries:
+            self._remove(next(iter(self.items)))
 
 
 def _has_db_quota_error(errors):
@@ -94,11 +185,13 @@ def _has_db_quota_error(errors):
 
 
 class Budget:
-    """Serialize advanced tool calls per bot. Keep the last 5% for basic commands."""
+    """Bound advanced tool calls per bot. Keep the last 5% for basic commands."""
 
     def __init__(self, service):
         self.service = service
-        self.lock = asyncio.Lock()
+        self.slots = asyncio.Semaphore(2)
+        self.quota_lock = asyncio.Lock()
+        self.cache = MemoryCache()
         self.pending = 0
         self.blocked_until = 0.0
         self.checked_until = 0.0
@@ -122,7 +215,7 @@ class Budget:
             if limit and spent is not None:
                 self.checked_until = now + min(60, reset)
                 if spent >= limit * 0.95:
-                    self.blocked_until = now + reset
+                    self.blocked_until = max(self.blocked_until, now + reset)
 
     def get_report_cache(self, code):
         now = time.monotonic()
@@ -159,7 +252,6 @@ class Request:
         except httpx.HTTPStatusError as exc:
             if (
                 exc.response.status_code == 400
-                and self.budget.supports_db_quota
                 and QUOTA in query
             ):
                 try:
@@ -173,7 +265,7 @@ class Request:
                     )
             raise
         errors = rows(obj(payload).get("errors"))
-        if errors and self.budget.supports_db_quota and QUOTA in query and _has_db_quota_error(errors):
+        if errors and QUOTA in query and _has_db_quota_error(errors):
             self.budget.supports_db_quota = False
             return await self.budget.service._post(query.replace(QUOTA, QUOTA_BASIC), variables)
         return payload
@@ -212,9 +304,11 @@ class Request:
         return {}
 
     async def preflight(self):
-        self.budget.check()
-        if time.monotonic() >= self.budget.checked_until:
-            await self.fetch("query Budget { " + self.budget.quota_fields() + " }", {})
+        # Quota reads are shared. check/update are synchronous on this event loop.
+        async with self.budget.quota_lock:
             self.budget.check()
             if time.monotonic() >= self.budget.checked_until:
-                raise LogError("无法确认 FFLogs 剩余额度，暂不执行深入查询。")
+                await self.fetch("query Budget { " + self.budget.quota_fields() + " }", {})
+                self.budget.check()
+                if time.monotonic() >= self.budget.checked_until:
+                    raise LogError("无法确认 FFLogs 剩余额度，暂不执行深入查询。")

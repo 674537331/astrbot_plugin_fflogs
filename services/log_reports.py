@@ -4,7 +4,18 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 from . import log_tables as tables
-from .log_data import CODE, LogError, chinese, label, link, number, obj, rows, timestamp
+from .log_data import (
+    CODE,
+    REPORT_CACHE_TTL,
+    LogError,
+    chinese,
+    label,
+    link,
+    number,
+    obj,
+    rows,
+    timestamp,
+)
 
 INFO = """region { slug compactName name } startTime
     archiveStatus { isArchived isAccessible }
@@ -20,14 +31,31 @@ SECTIONS = {
     "overview": {"damage": "DamageDone", "healing": "Healing", "debuffs": "Debuffs", "deaths": "Deaths"},
     "healing": {"healing": "Healing", "resources": "Resources", "deaths": "Deaths"},
     "deaths": {"deaths": "Deaths"},
-    "skills": {"casts": "Casts", "buffs": "Buffs", "debuffs": "Debuffs"},
+    "skills": {"casts": "Casts", "buffs": "Buffs", "enemyDebuffs": "Debuffs"},
     "progress": {},
 }
-CAST_FILTER = (
-    "type = 'cast' and ability.id in ("
-    + ",".join(str(action_id) for action_id in tables.TRACKED_CAST_IDS)
-    + ")"
-)
+
+
+def parse_modes(mode, skill=""):
+    names = set(re.split(r"[,，、\s]+", mode.strip().lower())) if mode.strip() else set()
+    if "wipe" in names:
+        names.remove("wipe")
+        names.update(("overview", "deaths"))
+    if skill.strip():
+        tables.resolve_skill(skill)
+        names.add("skills")
+    if not names:
+        names.add("overview")
+    if not names <= SECTIONS.keys():
+        raise LogError("复盘支持 overview、progress、deaths、healing、skills、wipe，可逗号组合。")
+    return tuple(m for m in SECTIONS if m in names)
+
+
+def cast_filter(focus):
+    ids = [i for i in tables.TRACKED_CAST_IDS if not focus or tables.SKILL_ALIASES.get(i, i) == focus]
+    return "type = 'cast' and ability.id in (" + ",".join(map(str, ids)) + ")"
+
+
 DEBUFF_FILTER = "type in ('applydebuff','applydebuffstack')"
 FFLOGS_HOST = re.compile(r"(?:[a-z]{2,3}\.)?fflogs\.com")
 ANON_CODE = re.compile(r"a:[A-Za-z0-9]+")
@@ -152,38 +180,71 @@ def progress(fights, phases):
                        "团灭": sum(f.get("kill") is False and not f.get("inProgress") for f in attempts),
                        "通关": len(clears),
                        "最远": describe(best, phases),
-                       "最后": describe(attempts[-1], phases)})
-    return {"进度": result, "依据": "按首领和难度分组。优先通关，再比较整场剩余比例 fightPercentage（越低越远）。"
-            "组内比例缺失或相同时按阶段、首领剩余血量和时长估计。进行中的场次不计入团灭。"}
+                       "最后": "同最远" if best is attempts[-1] else describe(attempts[-1], phases)})
+    return {"进度": result, "依据": "通关优先，整场剩余比例越低越远，缺失时按阶段和血量估计。"}
 
 
-def selection(mode, ids, selected, *, include_details=True):
-    fields = []
-    if mode in {"overview", "healing"}:
-        fields.append(f"rankings(fightIDs: {ids}, playerMetric: rdps)")
-        if mode == "healing":
-            fields.append(f"hpsRankings: rankings(fightIDs: {ids}, playerMetric: hps)")
+def selection(modes, fight, selected, focus, *, include_details=True):
+    """A single union of projections. Keep friendly and enemy debuffs distinct."""
+    ids = [fight["id"]]
+    fields = {}
+    if "overview" in modes or "healing" in modes:
+        fields["rankings"] = f"rankings(fightIDs: {ids}, playerMetric: rdps)"
+        if "healing" in modes:
+            fields["hpsRankings"] = f"hpsRankings: rankings(fightIDs: {ids}, playerMetric: hps)"
         if include_details:
-            fields.append(f"details: playerDetails(fightIDs: {ids})")
-    for alias, kind in SECTIONS[mode].items():
-        extra = ""
-        if mode == "skills" and selected:
-            extra = f", sourceID: {selected}"
-        if mode == "skills" and kind == "Debuffs":
-            extra += ", hostilityType: Enemies"
-        fields.append(f"{alias}: table(dataType: {kind}, fightIDs: {ids}{extra})")
-    if mode == "skills":
-        if selected:
-            fields.append(
-                f"food: table(dataType: Buffs, fightIDs: {ids}, "
-                f"targetID: {selected}, abilityID: {tables.FOOD_STATUS_ID})"
+            fields["details"] = f"details: playerDetails(fightIDs: {ids})"
+    source = f", sourceID: {selected}" if selected else ""
+    target = f", targetID: {selected}" if selected else ""
+    for mode in modes:
+        for alias, kind in SECTIONS[mode].items():
+            if mode == "skills" and isinstance(focus, str) and alias != "casts":
+                continue
+            if focus == "食物" and alias == "casts":
+                continue
+            extra = source if mode == "skills" else ""
+            if alias == "enemyDebuffs":
+                extra += ", hostilityType: Enemies"
+            fields[alias] = f"{alias}: table(dataType: {kind}, fightIDs: {ids}{extra})"
+    if "skills" in modes:
+        if (selected and not focus) or focus == "食物":
+            fields["food"] = (f"food: table(dataType: Buffs, fightIDs: {ids}"
+                              f"{target}, abilityID: {tables.FOOD_STATUS_ID})")
+        if focus in (None, "爆发药"):
+            fields["pots"] = (f"pots: events(fightIDs: {ids}, dataType: Buffs, "
+                              f"abilityID: {tables.POTION_STATUS_ID}, limit: 200{target}) {{ data nextPageTimestamp }}")
+        if not isinstance(focus, str):
+            fields["castPage"] = event_field(
+                "castPage", "Casts", fight["id"], fight["startTime"], fight["endTime"],
+                source, filter_expression=cast_filter(focus),
             )
-        pot_target = f", targetID: {selected}" if selected else ""
-        fields.append(
-            f"pots: events(fightIDs: {ids}, dataType: Buffs, "
-            f"abilityID: {tables.POTION_STATUS_ID}, limit: 200{pot_target}) {{ data nextPageTimestamp }}"
-        )
-    return "\n".join(fields)
+    return fields
+
+
+async def fetch_sections(req, code, fields, cache_key):
+    """Reuse only matching aliases, fight, player and filters across follow-up questions."""
+    data, missing = {}, {}
+    cache = req.budget.cache
+    for alias, query in fields.items():
+        value = cache.get(("field", cache_key, query)) if cache_key else None
+        if value is None:
+            missing[alias] = query
+        else:
+            data[alias] = value
+    if missing:
+        previous = len(req.warnings)
+        fresh = await get_report(req, code, "\n".join(missing.values()), optional=True)
+        for alias, query in missing.items():
+            value = fresh.get(alias)
+            if obj(value).get("data") is None:
+                req.warnings.append(f"{alias} 数据不可用。")
+                continue
+            data[alias] = value
+        if cache_key and previous == len(req.warnings):
+            for alias, query in missing.items():
+                if not obj(data[alias]).get("nextPageTimestamp"):
+                    cache.put(("field", cache_key, query), data[alias], REPORT_CACHE_TTL)
+    return data
 
 
 def event_field(
@@ -286,42 +347,50 @@ async def review_death(req, code, fight, deaths, selected, actors):
                 req.warnings.append("死前明细不完整，不能据此推断无人治疗。")
             timeline.extend(rows(page.get("data")))
         history = tables.death_history(timeline, target, when, fight["startTime"], actors)
-    return {"复盘对象": first["角色"], "死亡秒": first["秒"], "死前8秒": history,
-            "说明": "仅复盘所选范围首次死亡，最多显示末 24 条。缺失血量或治疗不代表为零。"
-                  "首死和最后一击不能单独证明团灭原因。"}
+    summary = tables.death_summary(history, first["致死技"])
+    limits = {r["最大生命"] for r in history}
+    if len(limits) == 1:
+        summary["最大生命"] = limits.pop()
+        for r in history:
+            r.pop("最大生命")
+    for row in history:
+        for field in ("溢出", "过量", "吸收"):
+            if row[field] == 0:
+                del row[field]
+    return {"复盘对象": first["角色"], "死亡秒": first["秒"], "死前8秒": history[-24:],
+            "首死摘要": summary, "死亡提示": "仅统计可见事件，缺失不代表零。"}
 
 
 async def report_info(req, code, wanted, need_players):
     cached = req.budget.get_report_cache(code)
     meta = cached.get("meta") if cached else None
-    if meta is None:
-        meta = await get_report(req, code, INFO)
-        status = obj(meta.get("archiveStatus"))
-        # Client credentials (/api/v2/client) may report isAccessible=false even for live public logs.
-        if status.get("isArchived") and status.get("isAccessible") is not True:
-            raise LogError("此战报已归档，当前公开接口不可读取。")
-        if not chinese(meta):
-            raise LogError("仅支持可确认属于国服的战报。")
-        req.budget.put_report_cache(code, meta=meta)
-    await req.preflight()
-    cached = req.budget.get_report_cache(code)
-    # Only an explicitly requested, completed fight is stable. A new pull may
-    # change both the last fight and progress for an already known boss.
     info = cached.get("info") if cached and need_players and type(wanted) is int else None
     if not info or not any(f.get("id") == wanted and f.get("inProgress") is False
                            for f in rows(info.get("fights"))):
-        info = await get_report(req, code, FIGHTS + (PLAYERS if need_players else ""))
-        if need_players and obj(info.get("masterData")).get("actors"):
-            req.budget.put_report_cache(code, info=info)
+        # Validate region, archive and quota before any tables or events. Fetch
+        # the fight list and access metadata in one round trip, including live reads.
+        previous = len(req.warnings)
+        info = await get_report(req, code, (INFO if meta is None else "") + FIGHTS + (PLAYERS if need_players else ""))
+        if meta is None:
+            meta = {key: info.get(key) for key in ("archiveStatus", "region", "startTime")}
+            status = obj(meta.get("archiveStatus"))
+            if status.get("isArchived") and status.get("isAccessible") is not True:
+                raise LogError("此战报已归档，当前公开接口不可读取。")
+            if not chinese(meta):
+                raise LogError("仅支持可确认属于国服的战报。")
+        if previous == len(req.warnings):
+            updates = {"meta": meta}
+            if need_players and obj(info.get("masterData")).get("actors"):
+                updates["info"] = info
+            req.budget.put_report_cache(code, **updates)
+    await req.preflight()
     return meta, info
 
 
-async def analyze_report(req, report, fight="", mode="", player="", *, expected=None):
+async def analyze_report(req, report, fight, modes, player, *, expected=None, skill=""):
     code, wanted = parse_report(report, fight.strip())
-    mode = mode.strip().lower() or "overview"
-    if mode not in SECTIONS:
-        raise LogError("mode 仅支持 overview、progress、deaths、healing、skills。")
-    meta, info = await report_info(req, code, wanted, need_players=mode != "progress")
+    focus = tables.resolve_skill(skill)
+    meta, info = await report_info(req, code, wanted, need_players=modes != ("progress",))
     try:
         fights, chosen = select_fights(info, wanted)
     except LogError:
@@ -336,83 +405,116 @@ async def analyze_report(req, report, fight="", mode="", player="", *, expected=
         if chosen.get("kill") is not True or chosen.get("inProgress"):
             return {"提示": "无法确认最佳成绩对应的场次已通关，未自动复盘。"}
     phases = {group.get("encounterID"): rows(group.get("phases")) for group in rows(info.get("phases"))}
-    result = {"战报开始": timestamp(meta.get("startTime")), "战报": link(code), "模式": mode}
-    if mode == "progress":
+    result = {"战报开始": timestamp(meta.get("startTime")), "战报": link(code), "模式": ",".join(modes)}
+    if "progress" in modes:
         if wanted:
             fights = [f for f in fights if f["encounterID"] == chosen["encounterID"]
                       and f.get("difficulty") == chosen.get("difficulty")]
         result.update(progress(fights, phases))
-        return result
+        if len(modes) == 1:
+            return result
 
     fid = chosen["id"]
     start, end = chosen["startTime"], chosen["endTime"]
-    duration = end - start
     result.update(describe(chosen, phases))
     result["战报"] = link(code, fid)
     if not wanted:
         result["选择"] = "未指定场次，取最后一场首领战斗"
     if chosen.get("inProgress"):
         req.warnings.append("本场尚未上传完毕，数据仅反映当前进度。")
+    cache_key = None
+    if chosen.get("inProgress") is False and not req.warnings:
+        cache_key = (code, fid, start, end, chosen["encounterID"], chosen.get("kill"))
+    result_key = ("result", cache_key, modes, player.strip(), focus)
+    reusable = cache_key and "progress" not in modes
+    if reusable:
+        cached = req.budget.cache.get(result_key)
+        if cached is not None:
+            return {**result, **cached}
     actors = tables.roster(info, chosen)
     details = None
     if not actors:
-        fallback = await get_report(req, code, f"details: playerDetails(fightIDs: [{fid}])", optional=True)
+        fallback = await fetch_sections(
+            req, code, {"details": f"details: playerDetails(fightIDs: [{fid}])"}, cache_key,
+        )
         details = fallback.get("details")
         actors = tables.roster(info, chosen, details)
         if not actors:
             req.warnings.append("无法确认本场参战名单，已跳过个人统计。")
             return result
     selected = tables.select_actor(actors, player.strip())
-    fields = selection(mode, [fid], selected, include_details=details is None)
-    data = await get_report(req, code, fields, optional=True)
+    fields = selection(modes, chosen, selected, focus, include_details=details is None)
+    data = await fetch_sections(req, code, fields, cache_key)
     if not data:
         return result
     if details is not None:
-        data = {**data, "details": details}
-    for field, kind in SECTIONS[mode].items():
-        if obj(data.get(field)).get("data") is None:
-            req.warnings.append(f"{kind} 表不可用。")
-    if mode == "skills":
-        extra = f", sourceID: {selected}" if selected else ""
-        casts, complete = await events(
-            req, code, chosen, "Casts", extra, pages=2, filter_expression=CAST_FILTER
-        )
-        potion_filter = f", abilityID: {tables.POTION_STATUS_ID}"
-        if selected:
-            potion_filter += f", targetID: {selected}"
-        pots, pots_complete = await events(
-            req, code, chosen, "Buffs", potion_filter, pages=2, limit=200, first_page=obj(data.get("pots")),
-        )
-        result.update(tables.skill_stats(data, casts, actors, selected, start, duration, complete,
-                                         pots=pots, pots_complete=pots_complete))
-        return result
+        data["details"] = details
+    analysis = {}
+    if "deaths" in data:
+        deaths = tables.death_rows(data["deaths"], actors, start)
+        relevant = [d for d in deaths if not selected or d["编号"] == selected]
+        limit = 30 if "deaths" in modes else 5
+        analysis["死亡总数" if not selected else "选手死亡数"] = len(relevant)
+        analysis["死亡"] = [{k: v for k, v in d.items() if not k.startswith("_")} for d in relevant[:limit]]
+        if len(relevant) > limit:
+            analysis["死亡列表上限"] = limit
+        if "deaths" in modes:
+            analysis.update(await review_death(req, code, chosen, deaths, selected, actors))
+    else:
+        deaths = []
+    if "overview" in modes or "healing" in modes:
+        analysis.update(await team_report(req, code, chosen, data, modes, actors, selected, deaths))
+    if "skills" in modes:
+        analysis.update(await skill_report(req, code, chosen, data, actors, selected, focus))
+    if reusable and not req.warnings and analysis:
+        req.budget.cache.put(result_key, analysis, 1800)
+    return {**result, **analysis}
 
-    deaths = tables.death_rows(data.get("deaths"), actors, start)
-    result["死亡"] = [{k: v for k, v in d.items() if not k.startswith("_")} for d in deaths[:30]]
-    if len(deaths) > 30:
-        req.warnings.append("死亡列表仅展示前 30 次。")
-    if mode == "deaths":
-        result.update(await review_death(req, code, chosen, deaths, selected, actors))
-        return result
+
+async def team_report(req, code, chosen, data, modes, actors, selected, deaths):
+    result = {}
     counts, aggregate = tables.penalties(data, actors)
     mp = tables.resources(data.get("resources"), actors)
-    if mode == "overview" and aggregate:
+    if "overview" in modes and aggregate:
         debuffs, _ = await events(req, code, chosen, "Debuffs", filter_expression=DEBUFF_FILTER)
         observed = tables.applications({"data": debuffs}, actors)
         for key, effects in observed.items():
             for effect, count in effects.items():
                 counts.setdefault(key, {}).setdefault(effect, count)
         result["未归属减益汇总"] = aggregate
-    missing_healers = [k for k, a in actors.items() if a["job"] in tables.HEALERS and k not in mp]
-    if mode == "healing" and missing_healers:
-        samples = await sample_healer_mp(req, code, chosen, missing_healers)
-        for k, values in tables.mp_samples({"data": samples}, actors).items():
-            mp.setdefault(k, values)
-        req.warnings.append("MP 仅反映可用资源表或受击采样，不代表全程蓝量。")
-    members, pairs = tables.team(data, actors, duration / 1000, deaths, counts, mp)
-    if mode == "healing":
-        members = [m for m in members if m["职业"] in tables.HEALERS]
-    result.update({"队员": members, "双奶": pairs,
-                   "说明": "分位来自本场公开排名，团灭或未排名时可能缺失。HPS 按本场时长估算。"
-                         "缺失字段不是零。死亡、过量率和减益次数不足以单独判定责任。"})
+    missing = [k for k, a in actors.items() if a["job"] in tables.HEALERS and k not in mp]
+    if "healing" in modes and missing:
+        samples = await sample_healer_mp(req, code, chosen, missing)
+        mp.update(tables.mp_samples({"data": samples}, actors))
+        result["蓝量提示"] = "受击采样仅反映采样点。"
+    seconds = (chosen["endTime"] - chosen["startTime"]) / 1000
+    members, pairs = tables.team(data, actors, seconds, deaths, counts, mp)
+    if "overview" not in modes:
+        members = [m for m in members if m["职能"] == "H"]
+    if selected:
+        members = [m for m in members if m["编号"] == selected]
+    result.update({"队员": members, "双奶": pairs})
     return result
+
+
+async def skill_report(req, code, fight, data, actors, selected, focus):
+    casts, complete = [], False
+    if not isinstance(focus, str):
+        extra = f", sourceID: {selected}" if selected else ""
+        casts, complete = await events(
+            req, code, fight, "Casts", extra, pages=2, filter_expression=cast_filter(focus),
+            first_page=obj(data.get("castPage")),
+        )
+    pots, pots_complete = [], False
+    if focus in (None, "爆发药"):
+        extra = f", abilityID: {tables.POTION_STATUS_ID}"
+        if selected:
+            extra += f", targetID: {selected}"
+        pots, pots_complete = await events(
+            req, code, fight, "Buffs", extra, pages=2, limit=200, first_page=obj(data.get("pots")),
+        )
+    return tables.skill_stats(
+        {**data, "debuffs": data.get("enemyDebuffs")}, casts, actors, selected,
+        fight["startTime"], fight["endTime"] - fight["startTime"], complete and not fight.get("inProgress"),
+        pots=pots, pots_complete=pots_complete, focus=focus,
+    )

@@ -97,3 +97,9 @@ def test_market_region_query_uses_all_listings_and_reports_fewer_worlds(monkeypa
 
 def test_market_empty_data():
     assert FFXIVService.lowest_world_listings([]) == []
+
+
+def test_model_world_price_is_filtered_before_top_five():
+    listings = [{"worldName": f"服务器{n}", "pricePerUnit": n, "quantity": 1} for n in range(1, 10)]
+    assert FFXIVService.lowest_world_listings(listings, only_world="服务器8") == [listings[7]]
+    assert not FFXIVService.lowest_world_listings(listings, only_world="白银乡")

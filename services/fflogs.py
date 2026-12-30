@@ -101,6 +101,7 @@ class FFLogsService:
         self.config = config
         self.token: str | None = None
         self.token_expiry = 0.0
+        self._client: httpx.AsyncClient | None = None
         self._auth_lock = asyncio.Lock()
         self._cooldown_until = 0.0
         self._directory_lock = asyncio.Lock()
@@ -144,6 +145,16 @@ class FFLogsService:
                     continue
         return None
 
+    def _http(self):
+        if self._client is None or self._client.is_closed:
+            self._client = create_http_client(self.config, timeout=20.0)
+        return self._client
+
+    async def aclose(self):
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
     async def _get_token(self) -> None:
         client_id = config_text(self.config, "client_id")
         client_secret = config_text(self.config, "client_secret")
@@ -152,14 +163,12 @@ class FFLogsService:
                 "请先在插件设置中填写 FFLogs Client ID 和 Client Secret。",
             )
 
-        async with create_http_client(self.config, timeout=10.0) as client:
-            response = await client.post(
-                FFLOGS_TOKEN_URL,
-                data={"grant_type": "client_credentials"},
-                auth=(client_id, client_secret),
-            )
-            response.raise_for_status()
-            data = response.json()
+        response = await self._http().post(
+            FFLOGS_TOKEN_URL, data={"grant_type": "client_credentials"},
+            auth=(client_id, client_secret), timeout=10.0,
+        )
+        response.raise_for_status()
+        data = response.json()
 
         token = data.get("access_token")
         if not isinstance(token, str) or not token:
@@ -213,12 +222,10 @@ class FFLogsService:
                     if not self.token or time.time() >= self.token_expiry:
                         await self._get_token()
                     token = self.token
-                async with create_http_client(self.config, timeout=20.0) as client:
-                    response = await client.post(
-                        FFLOGS_API_URL,
-                        headers={"Authorization": f"Bearer {token}"},
-                        json={"query": query, "variables": variables},
-                    )
+                response = await self._http().post(
+                    FFLOGS_API_URL, headers={"Authorization": f"Bearer {token}"},
+                    json={"query": query, "variables": variables},
+                )
                 response.raise_for_status()
                 return response.json()
             except httpx.HTTPStatusError as exc:

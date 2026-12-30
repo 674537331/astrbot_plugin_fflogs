@@ -48,10 +48,11 @@ class TestLogTools(unittest.TestCase):
         assert q.count("specName: $job") == q.count("timeframe: Historical") == 5
         assert q.count("difficulty: 101") == 5 and "partition" not in q
         assert "metric: healercombinedrdps" in q and "characterRankings" not in q
-        ranks = data["战绩"]
+        table = data["战绩"]
+        ranks = [{k: v for k, v in zip(table["列"], r, strict=True) if v is not None} for r in table["行"]]
         assert len(ranks) == 5 and ranks[0]["最佳分位"] == ranks[1]["中位分位"] == 0
         assert "最佳分位" not in ranks[2] and ranks[2]["通关次数"] == 6
-        assert ranks[0]["最快秒"] == 156.5 and ranks[0]["最佳数值"] == 18432.1
+        assert ranks[0]["最快"] == "2:37" and ranks[0]["最佳数值"] == 18432
 
     def test_invalid_inputs_never_call_fflogs(self):
         for args in [
@@ -193,3 +194,84 @@ class TestLogTools(unittest.TestCase):
         data = self.query(mode="recent")["近期战报"]
         assert len(data) == 1 and data[0]["已归档"] is False and data[0]["可访问"] is True
 
+
+    def test_cache_reuses_raw_rows_and_protects_key_dimensions(self):
+        self.svc._post.side_effect = [
+            quota(), response({"r0": zone(94.738291)}),
+            response({"r0": zone(21)}), response({"r0": zone(31)}),
+            response({"r0": zone(41)}), response({"r0": zone(51)}),
+            response({"r0": zone(61)}),
+        ]
+        first = self.query(detail="brief")
+        assert first["战绩"][0]["最佳分位"] == 94.7 and "通关次数" not in first["战绩"][0]
+        assert self.query(detail="kills")["战绩"][0]["通关次数"] == 6
+        assert self.query(detail="full")["战绩"][0]["最佳数值"] == 18432
+        assert self.svc._post.await_count == 2
+        for score, kw in [(21, {"server_name": "白金幻象"}), (31, {"character_name": "他人"}),
+                          (41, {"metric": "hps"}), (51, {"job": "学者"}), (61, {"timeframe": "Today"})]:
+            assert self.query(**kw)["战绩"][0]["最佳分位"] == score
+
+    def test_no_cache_for_errors_and_partial_results(self):
+        self.svc._post.side_effect = [quota(), response({"r0": zone(90), "r1": None}),
+                                     response({"r0": zone(92), "r1": zone(63)})]
+        assert "警告" in self.query(metric="rdps,hps")
+        second = self.query(metric="rdps,hps")
+        assert len(second["战绩"]) == 2 and second["战绩"][0]["最佳分位"] == 92
+
+    def test_best_grouping_default_keeps_old_ultimates_explicitly(self):
+        fights = [{"副本": "绝神兵", "指标": "rdps", "分组": version, "职业": "学者",
+                   "最佳分位": pct, "通关次数": 5} for version, pct in [("4.x", 90), ("6.x", 55)]]
+        brief = log_tools.project_summary(fights, False, "")["战绩"]
+        assert len(brief) == 1 and brief[0]["最佳分位"] == 90
+        assert log_tools.project_summary(fights, True, "")["战绩"] == fights
+        assert len(log_tools.project_summary(fights, False, "full")["战绩"]) == 2
+
+    def test_column_output_keeps_null_positions_and_limits_whole_rows(self):
+        rows = [{"副本": f"第{i}关", "分组": "万魔殿", "指标": "rdps", "职业": "学者",
+                 "最佳分位": None if i == 1 else i, "中位分位": None if i == 0 else 24}
+                for i in range(2500)]
+        result = json.loads(encode({"战绩": rows, "警告": ["测试"]}))
+        table = result["战绩"]
+        assert result["输出截断"] and result["警告"] == ["测试"]
+        assert table["指标"] == "rdps" and table["分组"] == "万魔殿"
+        assert all(len(row) == len(table["列"]) for row in table["行"])
+        assert table["行"][0][table["列"].index("最佳分位")] == 0
+        assert table["行"][1][table["列"].index("最佳分位")] is None
+
+    def test_two_concurrent_reads_share_one_preflight(self):
+        active = peak = checks = 0
+
+        async def post(query, variables):
+            nonlocal active, peak, checks
+            if "query Budget" in query:
+                checks += 1
+                await asyncio.sleep(0.005)
+                return quota()
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            return response({"r0": zone(10)})
+
+        self.svc._post.side_effect = post
+
+        async def run():
+            return await asyncio.gather(*(self.tools.run(
+                log_tools.query, character_name=name, server_name="白银乡", duty="M1S",
+            ) for name in "甲乙丙丁戊"))
+
+        answers = asyncio.run(run())
+        assert sum("排队" in text for text in answers) == 1
+        assert checks == 1 and peak == 2 and not self.tools.budget.pending
+
+    def test_ttl_and_lru_eviction(self):
+        from services.log_data import MemoryCache
+
+        cache = MemoryCache(max_entries=2)
+        cache.put("first", [1], 10)
+        cache.put("second", [2], 10)
+        assert cache.get("first") == [1]
+        cache.put("third", [3], 10)
+        assert cache.get("second") is None
+        cache.put("first", [4], 0)
+        assert cache.get("first") is None

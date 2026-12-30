@@ -365,12 +365,72 @@ def test_logs_model_tools_share_switch_and_never_send(plugin):
     async def run():
         assert await plugin.tool_fflogs(event, "角色", "白银乡", job="学者", metric="hps") == "模型结果"
         assert plugin.log_tools.run.await_args.kwargs["job"] == "学者"
-        assert await plugin.tool_analyze_fflogs(event, report="123456789abcdefg", mode="skills") == "模型结果"
+        assert await plugin.tool_fflogs(event, report="123456789abcdefg", mode="skills") == "模型结果"
         assert plugin.log_tools.run.await_args.kwargs["mode"] == "skills"
         plugin.config["feature_switches"] = {"logs": False}
-        assert "关闭" in await plugin.tool_analyze_fflogs(event, report="123456789abcdefg")
+        assert "关闭" in await plugin.tool_fflogs(event, report="123456789abcdefg")
         assert "关闭" in await plugin.tool_fflogs(event, "角色", "白银乡")
         assert plugin.log_tools.run.await_count == 2
         event.send.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_info_tool_price_uses_scoped_candidates_and_world(plugin):
+    plugin.ffxiv.find_items = AsyncMock(return_value=[(10, "A"), (20, "B")])
+    plugin.ffxiv.prices_for_id = AsyncMock(return_value="白银乡单价")
+    event = message("查价")
+
+    async def run():
+        assert "#2" in await plugin.tool_info(event, "price", "物品", world="白银乡")
+        assert "白银乡单价" not in await plugin.tool_info(message("", sender="乙"), "price", "#2")
+        assert "白银乡单价" == await plugin.tool_info(event, "price", "#2")
+        plugin.ffxiv.prices_for_id.assert_awaited_once_with(20, "B", world="白银乡")
+        event.send.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_info_tool_routes_text_without_rendering_or_sending(plugin):
+    event = message("今日日历")
+    plugin.wiki.search_ff14_wiki = AsyncMock(return_value=[plugin.host.WikiResult("物品", "装备", "摘要")])
+    plugin._cached_events = AsyncMock(return_value=[])
+    plugin.ffxiv.format_events = Mock(return_value="最新活动")
+    plugin._render_image = AsyncMock()
+    plugin.pvp.format_status = Mock(return_value="轮换文本")
+    plugin.ocean.format_voyages = Mock(return_value="近海")
+    plugin.fflogs.list_duties = AsyncMock(return_value="副本清单")
+    plugin.ffxiv.query_patch = AsyncMock(return_value="更新公告")
+    plugin._fashion_result = AsyncMock(return_value=("时尚评鉴", "image"))
+
+    async def run():
+        for mode, term in [("wiki", "摘要"), ("events", "最新活动"), ("calendar", "日常清单"),
+                           ("patch", "更新公告"), ("pvp", "轮换文本"), ("ocean", "近海"),
+                           ("duties", "副本清单"), ("fashion", "时尚评鉴")]:
+            assert term in await plugin.tool_info(event, mode, "物品" if mode == "wiki" else "")
+        plugin._render_image.assert_not_awaited()
+        event.send.assert_not_awaited()
+        for name in ("subscribe", "unsubscribe", "diag"):
+            assert "未知" in await plugin.tool_info(event, name)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode,feature", [
+    ("price", "price"), ("wiki", "wiki_llm_tool"), ("events", "events"), ("calendar", "calendar"),
+    ("duties", "logs"), ("pvp", "pvp"), ("patch", "patch"), ("ocean", "ocean"), ("fashion", "fashion"),
+])
+def test_info_switches(plugin, mode, feature):
+    plugin.config["feature_switches"] = {feature: False}
+    assert "关闭" in asyncio.run(plugin.tool_info(message("查询"), mode, "物品"))
+
+
+def test_logs_pool_closes_on_terminate(plugin):
+    async def run():
+        client = plugin.fflogs._http()
+        assert plugin.fflogs._http() is client
+        await plugin.terminate()
+        assert client.is_closed
+        await plugin.terminate()
 
     asyncio.run(run())
