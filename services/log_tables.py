@@ -268,6 +268,7 @@ def _settled(events, target, when, start):
             snapshots.append(event)
 
     unmatched = set(range(len(actual)))
+    snapshots.sort(key=lambda row: (row.get("packetID") is None, number(row, "timestamp", "time")))
     for snap in snapshots:
         kind = snap["type"].removeprefix("calculated")
         ts = number(snap, "timestamp", "time")
@@ -276,19 +277,20 @@ def _settled(events, target, when, start):
             event = actual[i]
             if event["type"] != kind or event.get("sourceID") != snap.get("sourceID"):
                 continue
-            delta = abs(number(event, "timestamp", "time") - ts)
+            delta = number(event, "timestamp", "time") - ts
             if event.get("targetID", target) != snap.get("targetID", target):
                 continue
             if snap.get("packetID") is not None and event.get("packetID") is not None:
-                if snap["packetID"] != event["packetID"]:
-                    continue
-            elif (ability_id(snap) or ability(snap)) != (ability_id(event) or ability(event)):
+                if snap["packetID"] == event["packetID"]:
+                    matches.append((0, abs(delta), i))
                 continue
-            elif delta and (delta > 2000 or snap.get("amount") != event.get("amount")):
+            # Without a packet ID a snapshot cannot explain an earlier hit.
+            if not 0 <= delta <= 2000 or (delta and snap.get("amount") != event.get("amount")):
                 continue
-            matches.append((delta, i))
+            if (ability_id(snap) or ability(snap)) == (ability_id(event) or ability(event)):
+                matches.append((1, delta, i))
         if matches:
-            _, index = min(matches)
+            _, _, index = min(matches)
             unmatched.remove(index)
             # Preserve damage fields available only on the snapshot, never its HP.
             event = actual[index]
@@ -318,7 +320,7 @@ def death_history(events, target, when, start, actors=None):
     return sorted(lines, key=lambda r: r["距死亡秒"])
 
 
-def death_summary(history, cause):
+def death_summary(history, cause, reported_overkill=None):
     """Summarize all observed rows before trimming the displayed timeline."""
     damage = [r for r in history if r["事件"] in {"damage", "calculateddamage"}]
     heals = [r for r in history if r["事件"] in {"heal", "calculatedheal"}]
@@ -346,10 +348,13 @@ def death_summary(history, cause):
     if before:
         summary["末击前采样血量%"] = before["生命"] * 100 / before["最大生命"]
         summary["采样距死亡秒"] = before["距死亡秒"]
-    # FFLogs amount excludes overkill. Restore it before estimating mitigation.
+    # Sparse damage events omit zero absorption/overkill. Never attribute an
+    # independent shield event to a specific hit using a timestamp alone.
     raw = hit["未减伤"]
-    if raw and all(hit[k] is not None for k in ("数值", "吸收", "溢出")):
-        taken = hit["数值"] + hit["吸收"] + hit["溢出"]
+    ambiguous = not hit["吸收"] and any(r["距死亡秒"] == hit["距死亡秒"] for r in absorbs)
+    if raw and hit["数值"] is not None and not ambiguous:
+        overkill = hit["溢出"] if hit["溢出"] is not None else reported_overkill
+        taken = hit["数值"] + (hit["吸收"] or 0) + (overkill or 0)
         if taken <= raw:
             summary["末击估算减伤%"] = (raw - taken) * 100 / raw
     return summary
@@ -464,11 +469,18 @@ def resolve_skill(value):
     if not value.strip():
         return None
     key = value.strip().lower()
-    action = {"土阵": 188, "罩子": 188, "药": "爆发药", "食物": "食物",
+    action = {"土阵": 188, "罩子": (188, 24298), "学者罩子": 188, "贤者罩子": 24298,
+              "药": "爆发药", "食物": "食物",
               "技巧舞步": 16196, "桑巴": 16012, "疾风": 25868}.get(key) or skill_id({"name": key})
     if action is None:
         raise LogError("未收录该技能，请指定关键团减、团辅、食物或爆发药。")
     return action
+
+
+def matches_skill(action, focus):
+    if isinstance(focus, tuple):
+        return action in focus
+    return focus is None or action == focus
 
 
 def skill_stats(report, events, actors, selected, start, duration, complete, *, pots, pots_complete, focus=None):
@@ -502,12 +514,12 @@ def skill_stats(report, events, actors, selected, start, duration, complete, *, 
                 steps.setdefault(key, {})[sec] = FINISH_STEPS.get(ability_id(event))
     for points in times.values():
         points.sort()
-    if complete and (selected or isinstance(focus, int)):
+    if complete and (selected or isinstance(focus, (int, tuple))):
         for key, actor in actors.items():
             if selected and selected != key:
                 continue
             for action, (_, _, _, jobs) in SKILLS.items():
-                if actor["job"] in jobs.split() and (not focus or action == focus):
+                if actor["job"] in jobs.split() and matches_skill(action, focus):
                     counts.setdefault((key, action), 0)
     for key, points in times.items():
         stream_complete = pots_complete if key[1] == "爆发药" else complete
@@ -515,7 +527,7 @@ def skill_stats(report, events, actors, selected, start, duration, complete, *, 
             counts[key] = len(points)
     out = []
     for (key, action), uses in counts.items():
-        if focus and action != focus:
+        if not matches_skill(action, focus):
             continue
         if not uses and not (pots_complete if action == "爆发药" else complete):
             continue
@@ -531,7 +543,7 @@ def skill_stats(report, events, actors, selected, start, duration, complete, *, 
     for field in ("buffs", "food", "debuffs"):
         for row in table_rows(report.get(field), "auras"):
             action = skill_id(row)
-            if not action or (focus and action != focus):
+            if not action or not matches_skill(action, focus):
                 continue
             uptime = number(row, "totalUptime", "uptime")
             uses = number(row, "totalUses", "uses")

@@ -331,10 +331,10 @@ class FF14LogsPlugin(Star):
             limit(int): wiki 候选数 1～5。
             world(string): price 指定服务器，如白银乡。留空查国服最低五服。
         """
-        if not isinstance(mode, str) or not isinstance(query, str) or len(query) > 200:
+        if not all(isinstance(v, str) for v in (mode, query, world)) or len(query) > 200:
             return "请使用简短的文字参数。"
-        mode, query = mode.strip().lower(), query.strip()
-        if not isinstance(world, str) or len(world) > 30 or (world and mode != "price"):
+        mode, query, world = mode.strip().lower(), query.strip(), world.strip()
+        if len(world) > 30 or (world and mode != "price"):
             return "world 只用于查价，请填具体服务器名。"
         switches = {"wiki": "wiki_llm_tool", "duties": "logs"}
         if mode not in {*switches, "price", "events", "calendar", "patch", "ocean", "fashion", "pvp"}:
@@ -352,7 +352,7 @@ class FF14LogsPlugin(Star):
                     return self.wiki.format_unavailable(query, self.wiki.last_error) if self.wiki.last_error else "未找到资料。"
                 return log_data.encode({"资料": [item.to_dict() for item in results]})
             if mode == "price":
-                return await self._price_result(query, event, world=world.strip())
+                return await self._price_result(query, event, world=world)
             if mode == "events":
                 return await self._events_result()
             if mode == "calendar":

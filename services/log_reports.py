@@ -52,7 +52,7 @@ def parse_modes(mode, skill=""):
 
 
 def cast_filter(focus):
-    ids = [i for i in tables.TRACKED_CAST_IDS if not focus or tables.SKILL_ALIASES.get(i, i) == focus]
+    ids = [i for i in tables.TRACKED_CAST_IDS if tables.matches_skill(tables.SKILL_ALIASES.get(i, i), focus)]
     return "type = 'cast' and ability.id in (" + ",".join(map(str, ids)) + ")"
 
 
@@ -95,6 +95,10 @@ def fight_number(value):
 
 
 async def get_report(req, code, fields, *, optional=False):
+    # Cached metadata may lead straight to a table, or even to an event fallback.
+    # Only recheck quota when that first network read is actually needed.
+    if optional and not req.calls:
+        await req.preflight()
     query = f"""query SingleReport($code: String!) {{
       {req.budget.quota_fields()}
       reportData {{ report(code: $code) {{ {fields} }} }}
@@ -188,7 +192,7 @@ def selection(modes, fight, selected, focus, *, include_details=True):
     """A single union of projections. Keep friendly and enemy debuffs distinct."""
     ids = [fight["id"]]
     fields = {}
-    if "overview" in modes or "healing" in modes:
+    if fight.get("kill") is not False and ("overview" in modes or "healing" in modes):
         fields["rankings"] = f"rankings(fightIDs: {ids}, playerMetric: rdps)"
         if "healing" in modes:
             fields["hpsRankings"] = f"hpsRankings: rankings(fightIDs: {ids}, playerMetric: hps)"
@@ -347,12 +351,12 @@ async def review_death(req, code, fight, deaths, selected, actors):
                 req.warnings.append("死前明细不完整，不能据此推断无人治疗。")
             timeline.extend(rows(page.get("data")))
         history = tables.death_history(timeline, target, when, fight["startTime"], actors)
-    summary = tables.death_summary(history, first["致死技"])
-    limits = {r["最大生命"] for r in history}
+    summary = tables.death_summary(history, first["致死技"], first["溢出"])
+    limits = {r["最大生命"] for r in history if r["最大生命"] is not None}
     if len(limits) == 1:
         summary["最大生命"] = limits.pop()
         for r in history:
-            r.pop("最大生命")
+            r.pop("最大生命", None)
     for row in history:
         for field in ("溢出", "过量", "吸收"):
             if row[field] == 0:
@@ -383,7 +387,7 @@ async def report_info(req, code, wanted, need_players):
             if need_players and obj(info.get("masterData")).get("actors"):
                 updates["info"] = info
             req.budget.put_report_cache(code, **updates)
-    await req.preflight()
+        await req.preflight()
     return meta, info
 
 
@@ -482,11 +486,14 @@ async def team_report(req, code, chosen, data, modes, actors, selected, deaths):
             for effect, count in effects.items():
                 counts.setdefault(key, {}).setdefault(effect, count)
         result["未归属减益汇总"] = aggregate
-    missing = [k for k, a in actors.items() if a["job"] in tables.HEALERS and k not in mp]
+    missing = [k for k, a in actors.items() if a["job"] in tables.HEALERS and k not in mp
+               and (selected is None or selected == k)]
     if "healing" in modes and missing:
         samples = await sample_healer_mp(req, code, chosen, missing)
-        mp.update(tables.mp_samples({"data": samples}, actors))
-        result["蓝量提示"] = "受击采样仅反映采样点。"
+        observed = tables.mp_samples({"data": samples}, {k: actors[k] for k in missing})
+        if observed:
+            mp.update(observed)
+            result["蓝量提示"] = "受击采样仅反映采样点。"
     seconds = (chosen["endTime"] - chosen["startTime"]) / 1000
     members, pairs = tables.team(data, actors, seconds, deaths, counts, mp)
     if "overview" not in modes:

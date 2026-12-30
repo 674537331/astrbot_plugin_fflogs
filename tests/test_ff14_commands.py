@@ -382,7 +382,7 @@ def test_info_tool_price_uses_scoped_candidates_and_world(plugin):
     event = message("查价")
 
     async def run():
-        assert "#2" in await plugin.tool_info(event, "price", "物品", world="白银乡")
+        assert "#2" in await plugin.tool_info(event, "price", "物品", world="  白银乡  ")
         assert "白银乡单价" not in await plugin.tool_info(message("", sender="乙"), "price", "#2")
         assert "白银乡单价" == await plugin.tool_info(event, "price", "#2")
         plugin.ffxiv.prices_for_id.assert_awaited_once_with(20, "B", world="白银乡")
@@ -412,6 +412,8 @@ def test_info_tool_routes_text_without_rendering_or_sending(plugin):
         event.send.assert_not_awaited()
         for name in ("subscribe", "unsubscribe", "diag"):
             assert "未知" in await plugin.tool_info(event, name)
+        assert "最新活动" in await plugin.tool_info(event, "events", world=" 　 ")
+        assert "只用于查价" in await plugin.tool_info(event, "events", world=" 白银乡 ")
 
     asyncio.run(run())
 

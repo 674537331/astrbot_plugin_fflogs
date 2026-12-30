@@ -70,8 +70,10 @@ def _json(data):
 
 
 def _clock(seconds):
-    minutes, seconds = divmod(int(seconds + 0.5), 60)
-    return f"{minutes}:{seconds:02d}"
+    total = int(abs(seconds) + 0.5)
+    sign = "-" if seconds < 0 and total else ""
+    minutes, remainder = divmod(total, 60)
+    return f"{sign}{minutes}:{remainder:02d}"
 
 
 _CLOCKS = {"时长秒": "时长", "最快秒": "最快", "施放秒": "施放时间", "秒": "时间",
