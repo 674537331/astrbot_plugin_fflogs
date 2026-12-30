@@ -1,0 +1,50 @@
+name: Publish v2.6.0
+on:
+  push:
+    branches: [release/v2.6.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == '674537331/astrbot_plugin_fflogs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Publish verified master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: 5dc4cd9a1c82e992fe6a7b8aba3febdd3e6d43b4
+          NOTES: |
+            ## 升级提示
+
+            按名称配置了工具白名单或人格提示词的用户，请将 `search_fflogs`、`analyze_fflogs` 替换为 `ff14_logs`，将 `search_ff14_wiki` 替换为 `ff14_info`。原有斜杠命令、FFLogs 凭据和订阅继续有效。
+
+            ## 主要更新
+
+            - **自然语言查询**覆盖国服最低价前五服、指定服务器物价、百科、活动、日历、版本公告、海钓、时尚评鉴、PvP 和副本目录。
+            - **角色战绩**支持按职业和指标查 rDPS、nDPS、cDPS、HPS 和双奶表现，可定位最佳场次、队友及近期战报。保留历代绝本成绩，隐藏无记录的分组和阶段。
+            - **单场复盘**可用公开国服战报链接或角色最佳场次，一次查看全队表现、开荒进度、首死前 8 秒、治疗分工、蓝量、减伤、团辅和爆发药。支持按玩家和技能筛选。
+            - **复盘修正**包括开怪前用药时间、无盾末击减伤估算、快照去重和血量汇总。“罩子”可分别查询学者和贤者的技能。
+            - **批量战绩**默认显示简表，单本保留详情。合并取表并缓存成功结果，团灭时跳过排名，完全命中缓存时不查额度。
+
+            详见 [使用说明](https://github.com/674537331/astrbot_plugin_fflogs/blob/v2.6.0/README.md) · [版本差异](https://github.com/674537331/astrbot_plugin_fflogs/compare/v2.5.1...v2.6.0)
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)" = "$TARGET"
+          gh release create v2.6.0 --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title 'FF14 助手 v2.6.0' --notes "$NOTES" --latest
+      - name: Check public source ZIP and plugin version
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/v2.6.0.zip" -o "$RUNNER_TEMP/plugin.zip"
+          python - "$RUNNER_TEMP/plugin.zip" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert z.testzip() is None
+              root = z.namelist()[0].split("/")[0] + "/"
+              assert "version: 2.6.0" in z.read(root+"metadata.yaml").decode().splitlines()
+              assert "## 2.6.0 - 2026-12-30" in z.read(root+"CHANGELOG.md").decode().splitlines()
+              assert root+".github/workflows/publish-260.yml" not in z.namelist()
+              for path in ["main.py", "services/log_reports.py", "services/log_tools.py", "requirements.txt"]:
+                  assert z.read(root+path)
+              print("Verified v2.6.0 public archive")
+          PY
